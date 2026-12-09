@@ -345,12 +345,57 @@ class MegaboxClient(object):
 # 4) 텔레그램
 # ======================================================================
 
+def gh_annotate(msg, level="error"):
+    """GitHub Actions 실행 화면에 경고/오류 표시를 남긴다 (로컬 실행에서는 무시)."""
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        safe_print("::{0}::{1}".format(level, msg.replace("\n", " ")))
+
+
+def gh_summary(markdown):
+    """Actions 실행 요약(Job Summary)에 한 줄 남긴다."""
+    path = os.environ.get("GITHUB_STEP_SUMMARY")
+    if not path:
+        return
+    try:
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(markdown.rstrip() + "\n")
+    except Exception:
+        pass
+
+
+def telegram_check():
+    """봇 토큰이 실제로 살아 있는지 확인한다. 토큰 값 자체는 절대 출력하지 않는다."""
+    token = str(CONFIG.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    chat_id = str(CONFIG.get("TELEGRAM_CHAT_ID") or "").strip()
+    if not token or not chat_id:
+        log("TELEGRAM_BOT_TOKEN / TELEGRAM_CHAT_ID 가 비어 있습니다 → 알림을 보낼 수 없습니다.", "ERROR")
+        gh_annotate("텔레그램 Secrets(TELEGRAM_BOT_TOKEN, TELEGRAM_CHAT_ID)가 비어 있습니다.")
+        return False
+    try:
+        r = requests.get("https://api.telegram.org/bot{0}/getMe".format(token), timeout=15)
+        j = r.json()
+        if j.get("ok"):
+            bot = j.get("result") or {}
+            log("텔레그램 봇 확인 OK: @{0} ({1}) / chat_id {2}".format(
+                bot.get("username"), bot.get("first_name"), chat_id))
+            return True
+        log("텔레그램 봇 확인 실패: HTTP {0} {1} / 토큰 길이 {2}자 (기대 46자)".format(
+            r.status_code, j.get("description"), len(token)), "ERROR")
+        gh_annotate("텔레그램 봇 토큰이 거부되었습니다 ({0}). Actions Secret TELEGRAM_BOT_TOKEN 값을 다시 확인하세요."
+                    .format(j.get("description")))
+        return False
+    except Exception as e:
+        log("텔레그램 봇 확인 예외: {0}".format(e), "WARN")
+        return False
+
+
 def telegram_send(text, silent=False):
     token = CONFIG.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = str(CONFIG.get("TELEGRAM_CHAT_ID", "")).strip()
     if not token or not chat_id:
         log("텔레그램 토큰/chat_id 미설정 → 알림을 보내지 못했습니다.\n"
             "        (내용)\n" + text, "ERROR")
+        gh_annotate("텔레그램 Secrets 가 비어 있어 알림을 보내지 못했습니다.")
         return False
     url = "https://api.telegram.org/bot{0}/sendMessage".format(token)
     payload = {
@@ -366,6 +411,7 @@ def telegram_send(text, silent=False):
             if j.get("ok"):
                 return True
             log("텔레그램 전송 실패: {0}".format(j.get("description")), "ERROR")
+            gh_annotate("텔레그램 전송 실패: {0}".format(j.get("description")))
             return False
         except Exception as e:
             log("텔레그램 전송 예외({0}/2): {1}".format(attempt, e), "WARN")
@@ -390,6 +436,7 @@ class Watcher(object):
         self.last_seat_check = {}  # playSchdlNo -> epoch
         self.meta = {}             # playSchdlNo -> 회차 정보(메시지용)
         self.seat_fail = {}        # playSchdlNo -> 연속 실패 횟수
+        self.stats = {"dates": 0, "showtimes": 0, "found": 0, "sent": 0, "failed": 0}
 
         rows = set(CONFIG["TARGET_ROWS"].upper())
         self.target_rows = rows
@@ -611,11 +658,15 @@ class Watcher(object):
         text = self.build_message(meta, targets, new_seats)
         ok = telegram_send(text)
         if ok:
+            self.stats["sent"] += 1
             self.save_state()   # 같은 좌석을 두 번 알리지 않도록 즉시 기록
-        log(("알림 전송 완료: " if ok else "알림 전송 실패: ") +
+        else:
+            self.stats["failed"] += 1
+        log(("알림 전송 완료: " if ok else "알림 전송 실패(다음 점검에서 재시도): ") +
             "{0} {1} → {2}".format(fmt_de(meta.get("playDe")),
                                    fmt_hhmm(meta.get("playStartTime")),
                                    ", ".join("{0}{1}".format(r, n) for r, n in targets)))
+        return ok
 
     # ---------- 회차 1개 처리 ----------
     def handle_showtime(self, item, is_first_sweep):
@@ -681,6 +732,7 @@ class Watcher(object):
         new_seats = [s for s in names if s not in before]
 
         if targets:
+            self.stats["found"] += 1
             log("{0} {1} → 목표좌석 {2} (사유: {3}, 잔여 {4})".format(
                 fmt_de(meta["playDe"]), fmt_hhmm(meta["playStartTime"]),
                 ", ".join(names), reason, rest))
@@ -699,12 +751,15 @@ class Watcher(object):
             elif first_look and mode == "priority" and not has_prio:
                 log("  (첫 점검 - 정중앙석 없음, 알림 생략)", "DEBUG")
             else:
-                self.alert(meta, targets, new_seats)
+                if not self.alert(meta, targets, new_seats):
+                    # 전송에 실패했으면 '알렸음'으로 남기지 않는다 → 다음 실행에서 다시 알린다
+                    self.alerted[schdl_no] = before
 
     # ---------- 한 바퀴 ----------
     def cycle(self, is_first_sweep=False):
         if not self.c.ok():
             return False
+        self.stats = {"dates": 0, "showtimes": 0, "found": 0, "sent": 0, "failed": 0}
         self.refresh_dates()
         if not self.open_dates:
             log("열린 날짜가 없습니다. 잠시 후 다시 확인합니다.", "WARN")
@@ -714,7 +769,9 @@ class Watcher(object):
         did_work = False
         for play_de in dates:
             items, _, _ = self.c.schedule(play_de, self.movie_no)
+            self.stats["dates"] += 1
             eligible = [x for x in items if self.eligible(x)]
+            self.stats["showtimes"] += len(eligible)
             if not eligible:
                 log("{0}: 대상 회차 없음".format(fmt_de(play_de)), "DEBUG")
                 self.c.success()
@@ -768,6 +825,8 @@ def main():
     if args.test:
         send_test_message()
         return 0
+
+    telegram_ok = telegram_check()
 
     log("=" * 66)
     log("메가박스 송도(트리플스트리트) DOLBY CINEMA 취소표 감시 시작")
@@ -829,6 +888,15 @@ def main():
 
                 if args.once:
                     watcher.save_state()
+                    st = watcher.stats
+                    gh_summary(
+                        "### 송도 돌비 알리미 점검 결과\n\n"
+                        "- 확인: 날짜 {0}개 / 회차 {1}개\n"
+                        "- 목표좌석이 있던 회차 {2}개 · 알림 전송 성공 {3}건 / 실패 {4}건\n"
+                        "- 텔레그램: {5}".format(
+                            st["dates"], st["showtimes"], st["found"],
+                            st["sent"], st["failed"],
+                            "정상" if telegram_ok else "**토큰/설정 확인 필요 (위 로그의 봇 확인 항목)**"))
                     if not did_work:
                         log("--once: 이번 점검을 완료하지 못했습니다 (서버 오류/차단).", "ERROR")
                         return 2
