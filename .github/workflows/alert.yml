@@ -2,8 +2,7 @@ name: 송도 돌비 취소표 알리미
 
 on:
   schedule:
-    # 10분마다 (GitHub cron 은 UTC 기준이지만 간격은 동일하게 10분)
-    - cron: '*/10 * * * *'
+    # 10분마다 (GitHub cron 은 UTC 기준이지만 간격은 동일하게 - cron: '3,13,23,33,43,53 * * * *'
   workflow_dispatch: # Actions 탭에서 수동 실행 버튼
 
 # 앞 실행이 길어지면 다음 실행은 겹치지 않게 건너뛴다
