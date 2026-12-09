@@ -44,7 +44,7 @@ PC 를 켜 둘 필요 없이 GitHub 서버에서 돕니다.
 | 키 | 기본값 | 설명 |
 | --- | --- | --- |
 | `START_TIME_MIN` / `START_TIME_MAX` | `1100` / `2359` | 이 시간대에 시작하는 회차만 |
-| `INCLUDE_AFTER_MIDNIGHT` | `False` | `True` 면 24:30 같은 심야 회차도 |
+| `INCLUDE_AFTER_MIDNIGHT` | `True` | 24:30 같은 자정 이후 심야 회차도 감시 (11:00 이전 오전 회차만 제외) |
 | `TARGET_ROWS` / `TARGET_SEAT_MIN` / `TARGET_SEAT_MAX` | `FGHIJK` / 10 / 16 | 목표 좌석 범위 |
 | `PRIORITY_ROWS` / `PRIORITY_SEAT_MIN` / `PRIORITY_SEAT_MAX` | `HIJ` / 11 / 14 | 정중앙(최우선) |
 | `MOVIE_KEYWORD` | `둠스데이` | 영화 제목 매칭 키워드 |

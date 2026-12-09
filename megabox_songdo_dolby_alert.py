@@ -835,8 +835,9 @@ def main():
     log("목표좌석: {0}열 {1}~{2}번 (★{3}열 {4}~{5}번)".format(
         CONFIG["TARGET_ROWS"], CONFIG["TARGET_SEAT_MIN"], CONFIG["TARGET_SEAT_MAX"],
         CONFIG["PRIORITY_ROWS"], CONFIG["PRIORITY_SEAT_MIN"], CONFIG["PRIORITY_SEAT_MAX"]))
-    log("시간대: {0}~{1} 시작 회차 / 폴링 {2}~{3}초".format(
+    log("시간대: {0}~{1} 시작 회차{2} / 폴링 {3}~{4}초".format(
         fmt_hhmm(CONFIG["START_TIME_MIN"]), fmt_hhmm(CONFIG["START_TIME_MAX"]),
+        " + 자정 이후 심야(24:30 등)" if CONFIG["INCLUDE_AFTER_MIDNIGHT"] else "",
         CONFIG["POLL_MIN_SEC"], CONFIG["POLL_MAX_SEC"]))
     dpm = int(CONFIG["DATES_PER_CYCLE"])
     log("한 주기에 날짜 {0}개씩 조회{1}".format(
