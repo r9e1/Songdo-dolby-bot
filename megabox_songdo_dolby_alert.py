@@ -111,7 +111,7 @@ CONFIG = {
     "NOTIFY_NEW_DATE": True,      # send one short notice when a new play date opens
     "HEARTBEAT_HOURS": 12,        # quiet proof-of-life message when nothing was sent for this long
     "SEAT_MAP_IMAGE": True,       # draw the seat map and send it with the alert (sendPhoto)
-    "FAIL_ALERT_AFTER": 2,        # consecutive failed sweeps before the telegram self-alert
+    "FAIL_ALERT_AFTER": 3,        # consecutive blocked/unknown sweeps before the self-alert
     "FAIL_ALERT_COOLDOWN_HOURS": 6,   # do not repeat that self-alert inside this window
 
     # ---------- misc ----------
@@ -125,7 +125,7 @@ CONFIG = {
     # Off by default: over the free VPN tunnel curl_cffi's own resolver timed out
     # (curl error 28) where plain requests answers in about a second. Set it to
     # "chrome124" only when a direct connection works and the TLS handshake is blocked.
-    "TLS_IMPERSONATE": "",
+    "TLS_IMPERSONATE": "chrome",
 
     # ---------- VPN fallback (when the site blocks overseas/cloud IPs) ----------
     # No VPN while a direct connection works; a free VPN Gate tunnel only when blocked.
@@ -309,6 +309,10 @@ class ApiError(Exception):
     """A request failed: network error, block, rate limit or a broken payload."""
 
 
+class Blocked(ApiError):
+    """The site answered with a block / rate limit / challenge page."""
+
+
 class NotModified(Exception):
     """304: the answer is unchanged, the previous one still holds."""
 
@@ -317,15 +321,16 @@ class SeatMapUnavailable(ApiError):
     """The seat map came back empty/partial: retry later, never treat as 'no seat'."""
 
 
-def new_http_session():
+def new_http_session(prefer_plain=False):
     """Return (session, impersonated).
 
     curl_cffi gives the TLS handshake of a real Chrome, which a WAF can tell apart
-    from a plain python handshake. It is optional: any problem falls back to
-    requests, which is what every earlier run used.
+    from a plain python handshake. Inside the vpn tunnel libcurl's own resolver has
+    timed out where requests answers in a second, so the caller drops it for good
+    after one slow/failed answer (prefer_plain).
     """
     profile = str(CONFIG.get("TLS_IMPERSONATE") or "").strip()
-    if profile:
+    if profile and not prefer_plain:
         try:
             from curl_cffi import requests as cffi_requests
             session = cffi_requests.Session(impersonate=profile)
@@ -338,7 +343,11 @@ def new_http_session():
 
 class MegaboxClient(object):
     def __init__(self):
+        self.tls_disabled = False
         self.s, self.impersonated = new_http_session()
+        # One user agent for the whole session: changing it per request is itself
+        # a bot signal. A new session picks a new one.
+        self.session_ua = random.choice(USER_AGENTS)
         headers = {
             "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
             "Referer": BASE_URL + "/on/oh/ohb/SimpleBooking/simpleBookingPage.do",
@@ -349,7 +358,7 @@ class MegaboxClient(object):
         }
         if not self.impersonated:
             # curl_cffi already sends the matching Chrome user agent
-            headers["User-Agent"] = USER_AGENT
+            headers["User-Agent"] = self.session_ua
         self.s.headers.update(headers)
         self._last_call = 0.0
         self._warmed = False
@@ -397,6 +406,22 @@ class MegaboxClient(object):
                 log("session warm-up failed on {0} (continuing): {1}".format(path, e), "WARN")
         self._warmed = True
 
+    def log_clock_offset(self, date_header):
+        """One line: how far the server clock is from local utc."""
+        raw = str(date_header or "").strip()
+        if not raw or getattr(self, "_clock_logged", False):
+            return
+        self._clock_logged = True
+        try:
+            from email.utils import parsedate_to_datetime
+            server_at = parsedate_to_datetime(raw)
+            if server_at.tzinfo is None:
+                return
+            delta = (server_at - datetime.now(server_at.tzinfo)).total_seconds()
+            log("server clock offset: {0:+.0f}s vs local".format(delta), "DEBUG")
+        except Exception:
+            pass
+
     def _note_latency(self, seconds):
         """A 200 that keeps arriving slowly means a slow tunnel, not a busy site."""
         try:
@@ -418,12 +443,9 @@ class MegaboxClient(object):
             self.vpn.penalize_slow(why)
 
     def rotate_user_agent(self):
-        """Walk the UA pool so a block does not meet the same header again."""
-        if self.impersonated:
-            return
-        self.ua_index = (self.ua_index + 1) % len(USER_AGENTS)
-        self.s.headers["User-Agent"] = USER_AGENTS[self.ua_index]
-        log("user-agent rotated ({0}/{1})".format(self.ua_index + 1, len(USER_AGENTS)), "DEBUG")
+        """A block means this session is burned: start a new one with a new ua."""
+        self.reset_session()
+        log("session renewed after a block (ua changed)", "DEBUG")
 
     def _conditional_headers(self, cache_key):
         item = (self.http_cache or {}).get(cache_key) or {}
@@ -435,19 +457,35 @@ class MegaboxClient(object):
         return headers
 
     def _post(self, path, payload, cache_key=None):
-        try:
-            return self._post_once(path, payload, cache_key)
-        except ApiError as e:
-            msg = str(e)
-            if cache_key and ("HTTP 412" in msg or "HTTP 400" in msg):
-                # The site did not like the conditional request: forget it and ask plainly.
-                self.http_cache.pop(cache_key, None)
-                return self._post_once(path, payload, None)
-            if "HTTP 403" in msg or "HTTP 429" in msg or "network error" in msg or "JSON decode" in msg:
-                self.rotate_user_agent()
-                self._pace()
-                return self._post_once(path, payload)
-            raise
+        """One request with a 1-2-4-8 s ladder for transient trouble.
+
+        A block is never retried here: it is reported to the sweep, which backs
+        off and counts it. A curl_cffi session that cannot reach the tunnel is
+        dropped for the rest of the run and plain requests takes over.
+        """
+        for wait in (1, 2, 4, 8):
+            try:
+                return self._post_once(path, payload, cache_key)
+            except (NotModified, Blocked):
+                raise
+            except ApiError as e:
+                msg = str(e)
+                if cache_key and ("HTTP 412" in msg or "HTTP 400" in msg):
+                    self.http_cache.pop(cache_key, None)
+                    cache_key = None
+                    continue           # ask again without the condition
+                if self.impersonated and ("network error" in msg or "HTTP 5" in msg):
+                    self.tls_disabled = True
+                    log("tls: curl_cffi failed inside the tunnel ({0}) -> "
+                        "plain requests for this run".format(msg), "WARN")
+                    self.reset_session()
+                    continue
+                if "network error" in msg or "server error" in msg or "JSON decode" in msg:
+                    log("transient error ({0}) -> retry in {1}s".format(msg, wait), "WARN")
+                    time.sleep(wait)
+                    continue
+                raise
+        return self._post_once(path, payload, cache_key)
 
     def _post_once(self, path, payload, cache_key=None):
         self._warmup()
@@ -466,11 +504,15 @@ class MegaboxClient(object):
 
         if r.status_code == 304:
             raise NotModified()
-        if r.status_code in (403, 429) or r.status_code >= 500:
+        if r.status_code in (403, 429, 510, 511):
             self.retry_after = _retry_after_seconds(r.headers.get("Retry-After"))
-            raise ApiError("HTTP {0} (blocked or rate limited)".format(r.status_code))
+            raise Blocked("HTTP {0} (blocked or rate limited)".format(r.status_code))
+        if r.status_code >= 500:
+            self.retry_after = _retry_after_seconds(r.headers.get("Retry-After"))
+            raise ApiError("HTTP {0} (server error)".format(r.status_code))
         if r.status_code != 200:
             raise ApiError("HTTP {0}".format(r.status_code))
+        self.log_clock_offset(r.headers.get("Date"))
         self._note_latency(time.time() - t0)
         if cache_key:
             etag = r.headers.get("ETag")
@@ -485,6 +527,9 @@ class MegaboxClient(object):
         try:
             data = json.loads(r.content.decode("utf-8-sig", "replace"))
         except ValueError:
+            body = r.content.decode("utf-8", "replace")[:400].lower()
+            if any(k in body for k in ("captcha", "blocked", "접속이 차단", "비정상")):
+                raise Blocked("challenge page instead of json")
             raise ApiError("JSON decode failed (response may be HTML or a block page)")
 
         # A response with none of the payload keys is an error answer (block page,
@@ -502,7 +547,10 @@ class MegaboxClient(object):
             self.s.close()
         except Exception:
             pass
-        self.s, _ = new_http_session()
+        self.s, self.impersonated = new_http_session(prefer_plain=self.tls_disabled)
+        self.session_ua = random.choice(USER_AGENTS)
+        if not self.impersonated:
+            headers["User-Agent"] = self.session_ua
         self.s.headers.update(headers)
         self._warmed = False
 
@@ -718,6 +766,12 @@ def telegram_send(text):
             j = r.json()
             if j.get("ok"):
                 return True
+            if r.status_code == 429:
+                wait = _telegram_retry_after(j)
+                if wait and attempt == 1:
+                    log("telegram 429: waiting {0}s as asked".format(wait), "WARN")
+                    time.sleep(wait)
+                    continue
             log("telegram send failed: {0}".format(j.get("description")), "ERROR")
             gh_annotate("telegram send failed: {0}".format(j.get("description")))
             return False
@@ -845,6 +899,15 @@ def render_seat_map(seats, meta, s_rows, s_lo, s_hi, t_rows, t_lo, t_hi):
     return buf.getvalue()
 
 
+def _telegram_retry_after(payload):
+    """Seconds telegram asked us to wait (parameters.retry_after)."""
+    params = (payload or {}).get("parameters") or {}
+    try:
+        return max(1.0, float(params.get("retry_after") or 0))
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def telegram_send_photo(caption, photo):
     """sendPhoto with the summary as caption; falls back to text on any error."""
     token = CONFIG.get("TELEGRAM_BOT_TOKEN", "").strip()
@@ -857,10 +920,21 @@ def telegram_send_photo(caption, photo):
         r = requests.post(url, timeout=25,
                           data={"chat_id": chat_id, "caption": text},
                           files={"photo": ("seatmap.png", photo, "image/png")})
-        if r.json().get("ok"):
+        body = r.json()
+        if body.get("ok"):
             return True
+        if r.status_code == 429:
+            wait = _telegram_retry_after(body)
+            if wait:
+                log("telegram 429 on sendPhoto: waiting {0}s".format(wait), "WARN")
+                time.sleep(wait)
+                body = requests.post(url, timeout=25,
+                                     data={"chat_id": chat_id, "caption": text},
+                                     files={"photo": ("seatmap.png", photo, "image/png")}).json()
+                if body.get("ok"):
+                    return True
         log("telegram sendPhoto failed: {0} (sending text only)".format(
-            r.json().get("description")), "WARN")
+            body.get("description")), "WARN")
     except Exception as e:
         log("telegram sendPhoto exception: {0} (sending text only)".format(e), "WARN")
     return telegram_send(caption)
@@ -905,7 +979,8 @@ class Watcher(object):
         self.vpn_fail_notified_at = 0.0   # last scan-failure notice sent (epoch)
         self.fail_streak = 0              # consecutive failed sweeps
         self.pending_notice = set()       # new dates not announced yet (no showtime seen)
-        self.stats = {"dates": 0, "showtimes": 0, "found": 0, "sent": 0, "failed": 0}
+        self.stats = {"dates": 0, "showtimes": 0, "found": 0, "sent": 0, "failed": 0,
+                      "unknown": 0}
 
         rows = set(CONFIG["TARGET_ROWS"].upper())
         self.target_rows = rows
@@ -1497,6 +1572,16 @@ class Watcher(object):
         self.prev_rest[schdl_no] = rest
 
         if rest <= 0:
+            # "0 seats" is only sold out when the answer is consistent. A missing or
+            # non numeric counter, or no seat total, is UNKNOWN: keep what we know.
+            raw_rest = item.get("restSeatCnt")
+            consistent = (str(raw_rest).strip().isdigit() and int(meta["totSeatCnt"]) > 0)
+            if not consistent:
+                self.stats["unknown"] += 1
+                log("{0} {1}: UNKNOWN (rest={2}, total={3}) - state kept".format(
+                    fmt_de(meta["playDe"]), fmt_hhmm(meta["playStartTime"]),
+                    raw_rest, meta["totSeatCnt"]), "WARN")
+                return
             # No seats left: no need to read the seat map
             if self.alerted.get(schdl_no):
                 self.alerted[schdl_no] = set()
@@ -1581,7 +1666,8 @@ class Watcher(object):
             deadline_at = time.time() + soft
         if not self.c.ok():
             return False
-        self.stats = {"dates": 0, "showtimes": 0, "found": 0, "sent": 0, "failed": 0}
+        self.stats = {"dates": 0, "showtimes": 0, "found": 0, "sent": 0, "failed": 0,
+                      "unknown": 0}
         self.refresh_dates()
         if not self.open_dates:
             log("no open dates. Will check again shortly.", "WARN")
@@ -1641,6 +1727,8 @@ class Watcher(object):
             did_work = True
         if did_work:
             self.maybe_heartbeat()
+        if self.stats["showtimes"] and self.stats["unknown"] >= self.stats["showtimes"]:
+            raise ApiError("UNKNOWN: every showtime returned an inconsistent answer")
         if not ok_dates and last_error is not None:
             raise last_error      # nothing was read at all -> backoff / failure alert
         return did_work
