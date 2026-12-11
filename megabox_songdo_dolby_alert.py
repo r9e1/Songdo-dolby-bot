@@ -592,9 +592,11 @@ class MegaboxClient(object):
             total = int(total_hint or 0)
         except (TypeError, ValueError):
             total = 0
+        log("seat map: {0} entries for a {1}-seat hall (remaining {2})".format(
+            len(seats), total or "?", rest), "INFO")
         if rest > 0 and not seats:
             raise SeatMapUnavailable("empty seat map ({0} seat(s) still on sale)".format(rest))
-        if total > 0 and 0 < len(seats) < total * 0.3:
+        if total > 0 and 0 < len(seats) < max(10, total * 0.05):
             raise SeatMapUnavailable(
                 "partial seat map ({0} entries for a {1}-seat hall)".format(len(seats), total))
         return seats
