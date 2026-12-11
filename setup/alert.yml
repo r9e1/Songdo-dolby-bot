@@ -1,12 +1,12 @@
-name: 송도 돌비 취소표 알리미
+name: monitor
 
 on:
   schedule:
-    # 10분마다 (GitHub cron 은 UTC 기준이지만 간격은 동일하게 10분)
+    # every 10 minutes (GitHub cron is UTC, the interval stays 10 minutes)
     - cron: '*/10 * * * *'
-  workflow_dispatch: # Actions 탭에서 수동 실행 버튼
+  workflow_dispatch: # manual run button in the Actions tab
 
-# 앞 실행이 길어지면 다음 실행은 겹치지 않게 건너뛴다
+# Skip a run when the previous one is still going
 concurrency:
   group: songdo-dolby-alert
   cancel-in-progress: false
@@ -23,23 +23,23 @@ jobs:
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
     steps:
-      - name: 저장소 받기
+      - name: checkout
         uses: actions/checkout@v4
 
-      - name: 파이썬 3.11
+      - name: setup
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           cache: 'pip'
 
-      - name: 의존성 설치
+      - name: install
         run: pip install -r requirements.txt
 
-      - name: state.json 자리 만들기
+      - name: init-state
         run: echo '{}' > state.json
 
-      # 직전 실행이 남긴 state.json (이미 알린 좌석 / 직전 잔여석) 을 이어받는다
-      - name: 이전 상태 복원
+      # Take over the state.json the previous run left (alerted seats / last remaining counts)
+      - name: restore-state
         uses: actions/cache/restore@v4
         with:
           path: state.json
@@ -47,11 +47,11 @@ jobs:
           restore-keys: |
             songdo-state-
 
-      - name: 한 바퀴 점검 (--once --dates 0)
+      - name: run
         run: python -u megabox_songdo_dolby_alert.py --once --dates 0
 
-      # 성공/실패와 무관하게 상태는 남긴다 (알림을 이미 보냈다면 그 기록이 중요)
-      - name: 상태 저장
+      # Keep the state even when the run fails (the record matters if an alert went out)
+      - name: save-state
         if: always()
         continue-on-error: true
         uses: actions/cache/save@v4
