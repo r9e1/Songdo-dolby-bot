@@ -27,11 +27,18 @@ GitHub Actions 용 메모
 """
 
 import argparse
+import base64
+import csv
 import html
 import json
 import os
 import random
+import re
+import shutil
+import socket
+import subprocess
 import sys
+import tempfile
 import time
 import traceback
 from datetime import datetime, timedelta
@@ -93,6 +100,16 @@ CONFIG = {
     "LOG_FILE": "",                    # "" 로 두면 파일 로그 안 함
     "STATE_FILE": "state.json",        # 실행 사이에 이어받을 상태 파일
     "BOOKING_URL": "https://www.megabox.co.kr/booking",
+
+    # ---------- VPN 우회 (메가박스가 해외/클라우드 IP 를 막을 때) ----------
+    # 직접 접속이 되면 VPN 을 쓰지 않는다. 막혔을 때만 무료 한국 VPN(VPN Gate)을 쓴다.
+    "VPN_ENABLED": True,               # False 면 우회 시도 안 함
+    "VPN_FORCE": False,                # True 면 직접 접속이 되어도 VPN 경유로 점검 (시험용)
+    "VPN_HOSTS": "www.megabox.co.kr",  # VPN 으로 보낼 호스트 (이 호스트 IP 만 터널 경유)
+    "VPN_PREFLIGHT_TIMEOUT_SEC": 5,    # VPN 없이 접속해 보는 타임아웃(초)
+    "VPN_CONNECT_WAIT_SEC": 15,        # VPN 서버 한 곳당 연결 대기(초)
+    "VPN_MAX_SERVERS": 6,              # 순차로 시도할 한국 서버 수
+    "VPN_DEADLINE_SEC": 300,           # VPN 준비 전체에 쓸 최대 시간(초) — 워크플로 8분 제한 안쪽
 }
 
 ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
@@ -436,6 +453,7 @@ class Watcher(object):
         self.last_seat_check = {}  # playSchdlNo -> epoch
         self.meta = {}             # playSchdlNo -> 회차 정보(메시지용)
         self.seat_fail = {}        # playSchdlNo -> 연속 실패 횟수
+        self.vpn_fail_notified_at = 0.0   # 점검 실패 안내를 마지막으로 보낸 시각(epoch)
         self.stats = {"dates": 0, "showtimes": 0, "found": 0, "sent": 0, "failed": 0}
 
         rows = set(CONFIG["TARGET_ROWS"].upper())
@@ -477,6 +495,7 @@ class Watcher(object):
                                 for k, v in (st.get("alerted") or {}).items())
             self.last_seat_check = dict((str(k), float(v))
                                         for k, v in (st.get("last_seat_check") or {}).items())
+            self.vpn_fail_notified_at = float(st.get("vpn_fail_notified_at") or 0)
             mv = str(st.get("movie_no") or "").strip()
             if mv and not str(CONFIG.get("MOVIE_NO") or "").strip():
                 CONFIG["MOVIE_NO"] = mv
@@ -504,6 +523,7 @@ class Watcher(object):
             "prev_rest": self.prev_rest,
             "alerted": dict((k, sorted(v)) for k, v in self.alerted.items() if v),
             "last_seat_check": self.last_seat_check,
+            "vpn_fail_notified_at": self.vpn_fail_notified_at,
         }
         tmp = path + ".tmp"
         try:
@@ -654,8 +674,22 @@ class Watcher(object):
         lines.append("🎟 {0}".format(meta.get("deep_link") or CONFIG["BOOKING_URL"]))
         return "\n".join(lines)
 
-    def alert(self, meta, targets, new_seats):
+    def alert(self, meta, targets, new_seats, before=None):
         text = self.build_message(meta, targets, new_seats)
+        if TELEGRAM_DEFERRED["active"]:
+            # VPN 이 켜져 있는 동안에는 텔레그램(토큰)을 절대 건드리지 않는다.
+            # VPN 을 완전히 내린 뒤 일반망으로 보내도록 대기열에 넣는다.
+            TELEGRAM_DEFERRED["queue"].append({
+                "text": text,
+                "schdl_no": str(meta.get("playSchdlNo") or ""),
+                "before": set(before or ()),
+            })
+            log("알림 보류(VPN 구간에서는 전송 안 함 → 종료 후 일반망으로 전송): {0} {1} → {2}".format(
+                fmt_de(meta.get("playDe")), fmt_hhmm(meta.get("playStartTime")),
+                ", ".join("{0}{1}".format(r, n) for r, n in targets)))
+            self.stats["sent"] += 1
+            self.save_state()
+            return True
         ok = telegram_send(text)
         if ok:
             self.stats["sent"] += 1
@@ -677,6 +711,7 @@ class Watcher(object):
             rest = 0
 
         meta = {
+            "playSchdlNo": schdl_no,
             "playDe": item.get("playDe"),
             "playStartTime": item.get("playStartTime"),
             "playEndTime": item.get("playEndTime"),
@@ -751,7 +786,7 @@ class Watcher(object):
             elif first_look and mode == "priority" and not has_prio:
                 log("  (첫 점검 - 정중앙석 없음, 알림 생략)", "DEBUG")
             else:
-                if not self.alert(meta, targets, new_seats):
+                if not self.alert(meta, targets, new_seats, before):
                     # 전송에 실패했으면 '알렸음'으로 남기지 않는다 → 다음 실행에서 다시 알린다
                     self.alerted[schdl_no] = before
 
@@ -789,7 +824,522 @@ class Watcher(object):
 
 
 # ======================================================================
-# 6) 메인
+# 6) VPN 우회 (무료 한국 VPN Gate) — 메가박스가 해외/클라우드 IP 를 막을 때
+# ======================================================================
+#
+# 보안 원칙 (사용자 요구: "항상 보안, 데이터 유출되는 거 없는지 잘 확인하고 움직여")
+#   1) 네트워크 분리 — OpenVPN 을 --route-nopull 로 띄워 기본 게이트웨이는 그대로 둔다.
+#      메가박스 호스트 IP(/32)만 tun 으로 보내고, 텔레그램·GitHub 등 나머지 트래픽은
+#      VPN 을 지나지 않는다.
+#   2) 시간 분리 — VPN 이 켜져 있는 동안에는 메가박스 비로그인 공개 조회만 한다.
+#      텔레그램(봇 토큰 사용)은 VPN 을 완전히 내린 뒤 일반망으로만 보낸다.
+#      VPN 구간에 생긴 알림은 대기열에 넣었다가 종료 후 전송한다.
+
+VPNOGATE_API = "https://www.vpngate.net/api/iphone/"
+
+# VPN 구간 동안 만들어진 알림을 담아 두는 대기열 (VPN 종료 후 전송)
+TELEGRAM_DEFERRED = {"active": False, "queue": []}
+
+# VPN 구간 동안 메가박스 호스트를 터널로 보낸 IP 로 고정한다 (DNS 가 다른 IP 를 줘도 안전하게)
+VPN_ROUTE_PIN = {}
+_ORIG_GETADDRINFO = socket.getaddrinfo
+
+
+def _pinned_getaddrinfo(host, port, family=0, type=0, proto=0, flags=0):
+    ip = VPN_ROUTE_PIN.get(host)
+    if ip:
+        return _ORIG_GETADDRINFO(ip, port, family, type, proto, flags)
+    return _ORIG_GETADDRINFO(host, port, family, type, proto, flags)
+
+
+def vpn_hosts():
+    raw = CONFIG.get("VPN_HOSTS") or "www.megabox.co.kr"
+    if isinstance(raw, list):
+        return [str(h).strip() for h in raw if str(h).strip()]
+    return [h.strip() for h in str(raw).split(",") if h.strip()]
+
+
+def resolve_ipv4(host):
+    """host 의 IPv4 주소 목록. 실패하면 빈 목록."""
+    try:
+        infos = _ORIG_GETADDRINFO(host, 443, socket.AF_INET, socket.SOCK_STREAM)
+    except Exception as e:
+        log("DNS 조회 실패({0}): {1}".format(host, e), "WARN")
+        return []
+    ips = []
+    for info in infos:
+        ip = info[4][0]
+        if ip not in ips:
+            ips.append(ip)
+    return ips
+
+
+def probe_tcp(host, timeout=5):
+    """host:443 에 TCP 로 붙어 본다. 되면 쓴 IP 를, 안 되면 None 을 돌려준다."""
+    try:
+        timeout = float(timeout)
+    except (TypeError, ValueError):
+        timeout = 5.0
+    for ip in resolve_ipv4(host):
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        s.settimeout(timeout)
+        try:
+            s.connect((ip, 443))
+            return ip
+        except Exception:
+            continue
+        finally:
+            try:
+                s.close()
+            except Exception:
+                pass
+    return None
+
+
+def _run(cmd, timeout=10):
+    """명령 실행 헬퍼. 예외 대신 (rc, 출력) 을 돌려준다."""
+    try:
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return p.returncode, ((p.stdout or "") + (p.stderr or "")).strip()
+    except Exception as e:
+        return 99, str(e)
+
+
+def parse_vpngate_csv(text):
+    """VPN Gate 공개 목록(CSV)에서 한국 서버만 골라 점수·속도 순으로 돌려준다."""
+    out = []
+    for line in str(text or "").splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or line.startswith("*vpn_servers"):
+            continue
+        if line.startswith("*"):
+            line = line[1:]
+        try:
+            fields = next(csv.reader([line]))
+        except Exception:
+            continue
+        if len(fields) < 15:
+            continue
+        if str(fields[6]).strip().upper() != "KR":
+            continue
+        cfg_b64 = str(fields[14]).strip()
+        if not cfg_b64:
+            continue
+        try:
+            cfg = base64.b64decode(cfg_b64 + "=" * (-len(cfg_b64) % 4)).decode("utf-8", "replace")
+        except Exception:
+            continue
+        if "remote " not in cfg or "BEGIN CERTIFICATE" not in cfg:
+            continue
+        remote_ip, remote_port, proto = "", "", ""
+        for cl in cfg.splitlines():
+            cl = cl.strip()
+            if cl.startswith("remote "):
+                parts = cl.split()
+                if len(parts) >= 3:
+                    remote_ip, remote_port = parts[1], parts[2]
+            elif cl.startswith("proto "):
+                proto = cl.split()[1]
+        if not remote_ip:
+            continue
+
+        def _num(v):
+            try:
+                return int(str(v).strip())
+            except (TypeError, ValueError):
+                return 0
+
+        out.append({
+            "name": str(fields[0]).strip(),
+            "ip": remote_ip,
+            "listed_ip": str(fields[1]).strip(),
+            "score": _num(fields[2]),
+            "ping": _num(fields[3]),
+            "speed": _num(fields[4]),
+            "sessions": _num(fields[7]),
+            "port": remote_port,
+            "proto": proto,
+            "cfg": cfg,
+        })
+    out.sort(key=lambda s: (s["score"], s["speed"]), reverse=True)
+    return out
+
+
+class VpnBypass(object):
+    """직접 접속이 막혔을 때만 무료 한국 VPN 으로 메가박스만 우회한다."""
+
+    def __init__(self):
+        self.mode = "none"      # none / direct / vpn / failed
+        self.ok = False
+        self.detail = ""
+        self.host = ""
+        self.server = {}
+        self.ip = ""
+        self.target_ips = []
+        self.dev = "tun"      # 실제 장치 이름(tun0)은 연결 후 로그에서 확인한다
+        self.openvpn = "openvpn"
+        self.proc = None
+        self.tmpdir = ""
+        self.pidfile = ""
+        self.logfile = ""
+        self.deadline = time.time() + float(CONFIG.get("VPN_DEADLINE_SEC") or 300)
+        self.attempts = []
+
+    # ---- 바깥에서 쓰는 것 ----
+    def summary_text(self):
+        if self.mode == "direct":
+            return "메가박스 직접 접속 (VPN 미사용)"
+        if self.mode == "vpn":
+            return "한국 VPN 경유: {0} ({1}:{2} {3}) · 텔레그램은 VPN 종료 후 일반망 전송".format(
+                self.server.get("name"), self.server.get("ip"),
+                self.server.get("port"), self.server.get("proto"))
+        return "실패: {0}".format(self.detail or "알 수 없음")
+
+    def prepare(self):
+        """직접 접속을 먼저 시도하고, 막혀 있으면 VPN 을 세운다."""
+        hosts = vpn_hosts()
+        self.host = hosts[0] if hosts else "www.megabox.co.kr"
+        t = float(CONFIG["VPN_PREFLIGHT_TIMEOUT_SEC"])
+
+        ip = probe_tcp(self.host, t)
+        if ip and not CONFIG["VPN_FORCE"]:
+            log("메가박스 직접 접속 OK ({0} → {1}) · VPN 없이 진행".format(self.host, ip))
+            self.mode, self.ok, self.detail = "direct", True, "직접 접속 성공"
+            return True
+        if ip:
+            log("VPN_FORCE=1 · 직접 접속이 되지만 VPN 경유로 점검합니다", "WARN")
+        else:
+            log("메가박스 직접 접속 실패 ({0}:443, {1:.0f}초 타임아웃) → 무료 한국 VPN 우회 시도".format(
+                self.host, t), "WARN")
+
+        if not CONFIG["VPN_ENABLED"]:
+            self.mode, self.detail = "failed", "메가박스 직접 접속 차단 + VPN_ENABLED=0"
+            log(self.detail, "ERROR")
+            return False
+        if not sys.platform.startswith("linux"):
+            self.mode = "failed"
+            self.detail = "VPN 우회는 Linux 에서만 가능합니다 (현재 {0})".format(sys.platform)
+            log(self.detail, "ERROR")
+            return False
+
+        rc, out = _run(["sudo", "-n", "true"], timeout=10)
+        if rc != 0:
+            self.mode = "failed"
+            self.detail = "passwordless sudo 사용 불가 (rc={0})".format(rc)
+            log(self.detail + ": " + out[:200], "ERROR")
+            return False
+
+        if not self.ensure_tools():
+            return False
+
+        servers = self.fetch_servers()
+        if not servers:
+            self.mode = "failed"
+            self.detail = "VPN Gate 한국 서버 목록을 받지 못했습니다"
+            log(self.detail, "ERROR")
+            return False
+
+        for idx, s in enumerate(servers, 1):
+            if time.time() > self.deadline:
+                log("VPN 준비 시간 한계({0}초) 도달 → 남은 서버 시도 중단".format(
+                    CONFIG["VPN_DEADLINE_SEC"]), "WARN")
+                break
+            log("VPN 서버 {0}/{1} 시도: {2} ({3}:{4} {5}, 점수 {6}, {7}Mbps, 접속자 {8})".format(
+                idx, len(servers), s["name"], s["ip"], s["port"], s["proto"],
+                s["score"], s["speed"] // 1000000, s["sessions"]))
+            t0 = time.time()
+            ok, why = self.connect(s)
+            self.attempts.append({"name": s["name"], "ip": s["ip"], "ok": ok,
+                                  "why": why, "seconds": round(time.time() - t0, 1)})
+            if not ok:
+                log("  연결 실패: {0} ({1:.1f}초)".format(why, time.time() - t0), "WARN")
+                self.teardown()
+                continue
+
+            self._log_isolation()
+            if probe_tcp(self.host, 6):
+                self.mode, self.ok = "vpn", True
+                self.detail = "{0} ({1}) 경유".format(s["name"], s["ip"])
+                log("메가박스 접속 OK — VPN 경유 확인 ({0})".format(self.detail))
+                TELEGRAM_DEFERRED["active"] = True
+                # 이후 메가박스 요청이 다른 IP 로 새지 않게 터널로 보낸 IP 로 고정
+                for h in hosts:
+                    VPN_ROUTE_PIN[h] = self.target_ips[0]
+                socket.getaddrinfo = _pinned_getaddrinfo
+                return True
+
+            log("  터널은 붙었지만 메가박스 접속 실패 → 다음 서버", "WARN")
+            self.teardown()
+
+        self.mode = "failed"
+        self.detail = "한국 VPN 서버 {0}곳 모두 실패".format(len(self.attempts))
+        log(self.detail, "ERROR")
+        return False
+
+    # ---- 준비 도구 ----
+    def ensure_tools(self):
+        found = shutil.which("openvpn")
+        if not found:
+            for p in ("/usr/sbin/openvpn", "/usr/bin/openvpn", "/sbin/openvpn"):
+                if os.path.exists(p):
+                    found = p
+                    break
+        if not found:
+            log("openvpn 미설치 → apt-get 으로 설치합니다", "INFO")
+            t0 = time.time()
+            rc, out = _run(["sudo", "-n", "apt-get", "update", "-qq"], timeout=180)
+            if rc != 0:
+                log("apt-get update 실패(계속 진행): {0}".format(out[-300:]), "WARN")
+            rc, out = _run(["sudo", "-n", "apt-get", "install", "-y", "-qq",
+                            "--no-install-recommends", "openvpn"], timeout=240)
+            for p in ("/usr/sbin/openvpn", "/usr/bin/openvpn", "/sbin/openvpn"):
+                if os.path.exists(p):
+                    found = p
+                    break
+            if not found:
+                self.mode = "failed"
+                self.detail = "openvpn 설치 실패 (rc={0})".format(rc)
+                log(self.detail + ": " + out[-300:], "ERROR")
+                return False
+            log("openvpn 설치 완료 ({0:.0f}초)".format(time.time() - t0))
+        self.openvpn = found
+        log("openvpn: {0}".format(self.openvpn))
+
+        if not os.path.exists("/dev/net/tun"):
+            log("/dev/net/tun 없음 → 생성 시도", "WARN")
+            _run(["sudo", "-n", "modprobe", "tun"], timeout=20)
+            _run(["sudo", "-n", "mkdir", "-p", "/dev/net"], timeout=10)
+            _run(["sudo", "-n", "mknod", "/dev/net/tun", "c", "10", "200"], timeout=10)
+            _run(["sudo", "-n", "chmod", "666", "/dev/net/tun"], timeout=10)
+        if not os.path.exists("/dev/net/tun"):
+            self.mode = "failed"
+            self.detail = "/dev/net/tun 없음 (TUN/TAP 사용 불가)"
+            log(self.detail, "ERROR")
+            return False
+        return True
+
+    def fetch_servers(self):
+        try:
+            r = requests.get(VPNOGATE_API, timeout=25, headers={"User-Agent": USER_AGENT})
+            r.raise_for_status()
+            text = r.text
+        except Exception as e:
+            log("VPN Gate 목록 조회 실패: {0}".format(e), "WARN")
+            return []
+        servers = parse_vpngate_csv(text)
+        n = max(1, int(CONFIG["VPN_MAX_SERVERS"]))
+        log("VPN Gate 한국 서버 {0}곳 확인 (상위 {1}곳 순차 시도)".format(len(servers), min(n, len(servers))))
+        return servers[:n]
+
+    # ---- 연결 ----
+    def connect(self, server):
+        ips = resolve_ipv4(self.host)
+        if not ips:
+            return False, "{0} DNS 조회 실패".format(self.host)
+        self.target_ips = ips
+        if not self.tmpdir:
+            self.tmpdir = tempfile.mkdtemp(prefix="songdo-dolby-vpn-")
+        # 설정 파일 이름에 표식을 남겨 종료 때 pkill -f 로 확실히 정리한다
+        cfg_path = os.path.join(self.tmpdir, "songdo-dolby-vpn.ovpn")
+        with open(cfg_path, "w", encoding="utf-8") as f:
+            f.write(server["cfg"])
+        os.chmod(cfg_path, 0o600)
+        self.pidfile = os.path.join(self.tmpdir, "openvpn.pid")
+        self.logfile = os.path.join(self.tmpdir, "openvpn.log")
+        console = os.path.join(self.tmpdir, "openvpn.console.log")
+
+        cmd = ["sudo", "-n", self.openvpn,
+               "--config", cfg_path,
+               "--dev", "tun",
+               "--dev-type", "tun",
+               # 기본 게이트웨이는 그대로 두고, 아래 --route 로 지정한 IP 만 터널로 보낸다
+               "--route-nopull",
+               "--data-ciphers", "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-128-CBC",
+               "--data-ciphers-fallback", "AES-128-CBC",
+               "--connect-timeout", "8",
+               "--connect-retry-max", "1",
+               "--auth-nocache",
+               "--writepid", self.pidfile,
+               "--log", self.logfile,
+               "--verb", "4"]
+        for ip in ips:
+            cmd += ["--route", ip, "255.255.255.255"]
+
+        log("OpenVPN 실행: {0}:{1} ({2}) · 메가박스 IP {3} 만 터널 경유".format(
+            server["ip"], server["port"], server["proto"], ", ".join(ips)))
+        try:
+            with open(console, "w", encoding="utf-8") as c:
+                self.proc = subprocess.Popen(cmd, stdout=c, stderr=subprocess.STDOUT,
+                                             stdin=subprocess.DEVNULL)
+        except Exception as e:
+            return False, "openvpn 실행 실패: {0}".format(e)
+
+        ok, why = self._wait_connected(float(CONFIG["VPN_CONNECT_WAIT_SEC"]))
+        if not ok:
+            return False, why
+
+        # 실제로 열린 tun 장치 이름 확인 (tun0 등)
+        dev = ""
+        try:
+            with open(self.logfile, "r", encoding="utf-8", errors="replace") as f:
+                mt = re.search(r"TUN/TAP device (\S+) opened", f.read())
+                if mt:
+                    dev = mt.group(1)
+        except Exception:
+            dev = ""
+        if not dev:
+            rc, out = _run(["ip", "-o", "link", "show", "type", "tun"], timeout=5)
+            for line in out.splitlines():
+                name = line.split(":")[1].strip() if ":" in line else ""
+                if name and not name.startswith("@"):
+                    dev = name
+                    break
+        self.dev = dev or "tun0"
+        log("tun 장치: {0}".format(self.dev))
+
+        # 라우트가 실제로 tun 으로 갔는지 확인하고, 아니면 직접 넣는다
+        for ip in ips:
+            rc, out = _run(["ip", "route", "get", ip], timeout=5)
+            if "dev {0}".format(self.dev) not in out:
+                log("  경로가 터널로 가지 않음 → 직접 추가: {0}/32".format(ip), "WARN")
+                _run(["sudo", "-n", "ip", "route", "add", ip + "/32", "dev", self.dev], timeout=5)
+        self.server = server
+        self.ip = server["ip"]
+        return True, ""
+
+    def _wait_connected(self, timeout):
+        done_mark = "Initialization Sequence Completed"
+        bad_marks = ("Options error", "AUTH_FAILED", "Cannot open TUN/TAP",
+                     "Exiting due to fatal error", "Cannot ioctl TUNSETIFF")
+        end = time.time() + timeout
+        while time.time() < end:
+            txt = ""
+            if os.path.exists(self.logfile):
+                try:
+                    with open(self.logfile, "r", encoding="utf-8", errors="replace") as f:
+                        txt = f.read()
+                except Exception:
+                    txt = ""
+            if done_mark in txt:
+                return True, ""
+            for bad in bad_marks:
+                if bad in txt:
+                    return False, bad + self._log_tail(txt)
+            if self.proc is not None and self.proc.poll() is not None:
+                return False, "openvpn 종료(코드 {0}){1}".format(self.proc.returncode, self._log_tail(txt))
+            time.sleep(0.5)
+        return False, "{0:.0f}초 안에 연결 완료 신호 없음".format(timeout) + self._log_tail(txt)
+
+    @staticmethod
+    def _log_tail(txt, lines=6):
+        tail = [ln for ln in str(txt or "").splitlines() if ln.strip()][-lines:]
+        return (" / " + " | ".join(tail)) if tail else ""
+
+    def _log_isolation(self):
+        """VPN 이 메가박스만 지나가는지 로그로 남긴다 (텔레그램·기본 경로는 VPN 미경유)."""
+        rc, out = _run(["ip", "-o", "link", "show"], timeout=5)
+        dev_line = ""
+        for line in out.splitlines():
+            if self.dev in line:
+                dev_line = line.strip()
+                break
+        log("터널 장치: {0}".format(dev_line or "(확인 실패)"))
+        for ip in self.target_ips:
+            rc, out = _run(["ip", "route", "get", ip], timeout=5)
+            log("경로 {0} → {1}".format(ip, " ".join(out.split())))
+        rc, out = _run(["ip", "route", "show", "default"], timeout=5)
+        log("기본 경로(VPN 미경유): {0}".format(" | ".join(out.splitlines()) or "(없음)"))
+        tg_ips = resolve_ipv4("api.telegram.org")
+        if tg_ips:
+            rc, out = _run(["ip", "route", "get", tg_ips[0]], timeout=5)
+            log("텔레그램 경로(VPN 미경유): {0}".format(" ".join(out.split())))
+
+    def teardown(self):
+        """VPN 을 확실히 내린다. 텔레그램 대기열은 이 뒤에 일반망으로 보낸다."""
+        TELEGRAM_DEFERRED["active"] = False
+        VPN_ROUTE_PIN.clear()
+        socket.getaddrinfo = _ORIG_GETADDRINFO
+        if self.proc is not None:
+            pid = ""
+            try:
+                with open(self.pidfile, "r", encoding="utf-8") as f:
+                    pid = f.read().strip()
+            except Exception:
+                pid = ""
+            if pid:
+                _run(["sudo", "-n", "kill", "-TERM", pid], timeout=8)
+            else:
+                try:
+                    self.proc.terminate()
+                except Exception:
+                    pass
+            end = time.time() + 8
+            while time.time() < end and self.proc.poll() is None:
+                time.sleep(0.3)
+            if self.proc.poll() is None:
+                if pid:
+                    _run(["sudo", "-n", "kill", "-KILL", pid], timeout=8)
+                try:
+                    self.proc.kill()
+                except Exception:
+                    pass
+            # 남은 프로세스가 있으면 표식으로 정리
+            _run(["sudo", "-n", "pkill", "-f", "songdo-dolby-vpn"], timeout=8)
+            log("OpenVPN 종료 완료 (pid {0})".format(pid or "-"))
+            self.proc = None
+        for ip in list(self.target_ips):
+            rc, out = _run(["ip", "route", "get", ip], timeout=5)
+            if "dev {0}".format(self.dev) in out:
+                _run(["sudo", "-n", "ip", "route", "del", ip + "/32", "dev", self.dev], timeout=5)
+        if self.tmpdir and os.path.isdir(self.tmpdir):
+            shutil.rmtree(self.tmpdir, ignore_errors=True)
+        self.tmpdir = ""
+
+
+def flush_deferred_alerts(watcher=None):
+    """VPN 을 내린 뒤, 보류해 둔 알림을 일반망으로 보낸다."""
+    queue = TELEGRAM_DEFERRED["queue"]
+    TELEGRAM_DEFERRED["active"] = False
+    if not queue:
+        return 0, 0
+    log("VPN 구간 종료 → 보류한 알림 {0}건을 일반망으로 전송합니다".format(len(queue)))
+    sent = failed = 0
+    for it in queue:
+        if telegram_send(it["text"]):
+            sent += 1
+        else:
+            failed += 1
+            if watcher is not None and it.get("schdl_no"):
+                # 못 보냈으면 '알렸음' 기록을 되돌려 다음 실행에서 다시 알린다
+                watcher.alerted[it["schdl_no"]] = set(it.get("before") or ())
+        time.sleep(0.5)
+    queue[:] = []
+    log("보류 알림 전송 결과: 성공 {0}건 / 실패 {1}건".format(sent, failed))
+    return sent, failed
+
+
+def notify_scan_failure(watcher, reason):
+    """점검이 아예 안 될 때(차단 + VPN 실패) 6시간에 한 번만 알린다. (일반망 전송)"""
+    now = time.time()
+    last = float(getattr(watcher, "vpn_fail_notified_at", 0) or 0)
+    if now - last < 6 * 3600:
+        log("점검 실패 안내는 6시간에 한 번만 보냅니다 (마지막: {0})".format(
+            datetime.fromtimestamp(last).strftime("%m-%d %H:%M") if last else "없음"))
+        return False
+    text = ("⚠️ 송도 돌비 알리미 점검 실패\n\n"
+            "메가박스가 해외·클라우드 IP 접속을 막고 있고,\n"
+            "무료 한국 VPN 우회도 실패했습니다.\n\n"
+            "사유: {0}\n\n"
+            "10분마다 다시 시도합니다. 자리가 나면 바로 알려드릴게요.").format(reason)
+    if telegram_send(text):
+        watcher.vpn_fail_notified_at = now
+        watcher.save_state()
+        return True
+    return False
+
+
+# ======================================================================
+# 7) 메인
 # ======================================================================
 
 def send_test_message():
@@ -849,23 +1399,33 @@ def main():
     watcher = Watcher(client)
     watcher.load_state()
 
-    # 영화 코드 확보
-    for attempt in range(5):
-        try:
-            watcher.movie_no = client.resolve_movie_no(datetime.now().strftime("%Y%m%d"))
-            break
-        except ApiError as e:
-            client.backoff("영화코드 조회 실패: {0}".format(e))
-            time.sleep(5)
-    else:
-        log("영화코드를 확인하지 못했습니다. 네트워크/설정을 확인하세요.", "ERROR")
-        return 1
-
-    log("감시 시작 (Ctrl+C 로 종료)")
-    if args.once:
-        log("--once 모드: 한 바퀴 점검하고 종료합니다.")
-    first_sweep = True
+    # ---- 메가박스 접속 (막혔을 때만 무료 한국 VPN 으로 우회) ----
+    bypass = VpnBypass()
     try:
+        bypass.prepare()
+        if not bypass.ok:
+            log("메가박스 조회 불가: {0}".format(bypass.detail), "ERROR")
+            gh_annotate("메가박스 접속 실패 + VPN 우회 실패: {0}".format(bypass.detail))
+            gh_summary("### 송도 돌비 알리미 점검 실패\n\n- 네트워크: {0}\n".format(bypass.summary_text()))
+            notify_scan_failure(watcher, bypass.detail)
+            return 2
+
+        # 영화 코드 확보
+        for attempt in range(3):
+            try:
+                watcher.movie_no = client.resolve_movie_no(datetime.now().strftime("%Y%m%d"))
+                break
+            except ApiError as e:
+                client.backoff("영화코드 조회 실패: {0}".format(e))
+                time.sleep(4)
+        else:
+            log("영화코드를 확인하지 못했습니다. 네트워크/설정을 확인하세요.", "ERROR")
+            return 1
+
+        log("감시 시작 (Ctrl+C 로 종료)")
+        if args.once:
+            log("--once 모드: 한 바퀴 점검하고 종료합니다.")
+        first_sweep = True
         while True:
             did_work = False
             try:
@@ -892,12 +1452,14 @@ def main():
                     st = watcher.stats
                     gh_summary(
                         "### 송도 돌비 알리미 점검 결과\n\n"
+                        "- 네트워크: {6}\n"
                         "- 확인: 날짜 {0}개 / 회차 {1}개\n"
                         "- 목표좌석이 있던 회차 {2}개 · 알림 전송 성공 {3}건 / 실패 {4}건\n"
                         "- 텔레그램: {5}".format(
                             st["dates"], st["showtimes"], st["found"],
                             st["sent"], st["failed"],
-                            "정상" if telegram_ok else "**토큰/설정 확인 필요 (위 로그의 봇 확인 항목)**"))
+                            "정상" if telegram_ok else "**토큰/설정 확인 필요 (위 로그의 봇 확인 항목)**",
+                            bypass.summary_text()))
                     if not did_work:
                         log("--once: 이번 점검을 완료하지 못했습니다 (서버 오류/차단).", "ERROR")
                         return 2
@@ -912,6 +1474,11 @@ def main():
                 log("사용자 중단(Ctrl+C). 감시를 종료합니다.")
                 return 0
     finally:
+        # VPN 구간과 텔레그램 구간을 완전히 분리한다:
+        #   1) VPN 터널을 먼저 완전히 내리고
+        #   2) 그 다음에야 일반망으로 보류 알림을 보낸다
+        bypass.teardown()
+        flush_deferred_alerts(watcher)
         watcher.save_state()
 
 
