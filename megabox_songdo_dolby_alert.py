@@ -401,8 +401,17 @@ class MegaboxClient(object):
         for path in ("/on/oh/ohb/SimpleBooking/simpleBookingPage.do", "/booking"):
             try:
                 self._pace()
-                self.s.get(BASE_URL + path, timeout=CONFIG["HTTP_TIMEOUT_SEC"])
+                timeout = 8 if self.impersonated else CONFIG["HTTP_TIMEOUT_SEC"]
+                self.s.get(BASE_URL + path, timeout=timeout)
             except Exception as e:
+                if self.impersonated:
+                    # libcurl inside the tunnel is the usual suspect: switch the whole
+                    # run to plain requests instead of failing again on every call.
+                    self.tls_disabled = True
+                    log("session warm-up failed with curl_cffi ({0}) -> plain requests".format(e),
+                        "WARN")
+                    self.reset_session()
+                    continue
                 log("session warm-up failed on {0} (continuing): {1}".format(path, e), "WARN")
         self._warmed = True
 
