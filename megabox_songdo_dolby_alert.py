@@ -108,7 +108,7 @@ CONFIG = {
     "VPN_HOSTS": "www.megabox.co.kr",  # VPN 으로 보낼 호스트 (이 호스트 IP 만 터널 경유)
     "VPN_PREFLIGHT_TIMEOUT_SEC": 5,    # VPN 없이 접속해 보는 타임아웃(초)
     "VPN_CONNECT_WAIT_SEC": 15,        # VPN 서버 한 곳당 연결 대기(초)
-    "VPN_MAX_SERVERS": 6,              # 순차로 시도할 한국 서버 수
+    "VPN_MAX_SERVERS": 15,             # 순차로 시도할 한국 서버 수
     "VPN_DEADLINE_SEC": 300,           # VPN 준비 전체에 쓸 최대 시간(초) — 워크플로 8분 제한 안쪽
 }
 
@@ -1159,6 +1159,11 @@ class VpnBypass(object):
                "--dev-type", "tun",
                # 기본 게이트웨이는 그대로 두고, 아래 --route 로 지정한 IP 만 터널로 보낸다
                "--route-nopull",
+               # 서버가 밀어주는 redirect-gateway / dhcp-option 은 --route-nopull 상태에서
+               # 'Options error: ... cannot be used in this context ([PUSH-OPTIONS])' 로 떨어져
+               # 정상 서버까지 탈락한다. 푸시 단계에서 무시해 기본 경로·DNS 를 건드리지 않는다.
+               "--pull-filter", "ignore", "redirect-gateway",
+               "--pull-filter", "ignore", "dhcp-option",
                "--data-ciphers", "AES-256-GCM:AES-128-GCM:CHACHA20-POLY1305:AES-128-CBC",
                "--data-ciphers-fallback", "AES-128-CBC",
                "--connect-timeout", "8",
