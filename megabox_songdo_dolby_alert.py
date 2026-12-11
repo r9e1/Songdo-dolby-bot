@@ -434,7 +434,7 @@ class MegaboxClient(object):
             total = 0
         if rest > 0 and not seats:
             raise SeatMapUnavailable("empty seat map ({0} seat(s) still on sale)".format(rest))
-        if total > 0 and seats and len(seats) < total * 0.5:
+        if total > 0 and 0 < len(seats) < total * 0.3:
             raise SeatMapUnavailable(
                 "partial seat map ({0} entries for a {1}-seat hall)".format(len(seats), total))
         return seats
@@ -561,6 +561,10 @@ def telegram_send(text, silent=False, buttons=None):
                 return True
             log("telegram send failed: {0}".format(j.get("description")), "ERROR")
             gh_annotate("telegram send failed: {0}".format(j.get("description")))
+            if buttons:
+                # Never lose an alert over the buttons: send it as plain text.
+                log("retrying the alert without the booking buttons", "WARN")
+                return telegram_send(text, silent=silent, buttons=None)
             return False
         except Exception as e:
             log("telegram send exception({0}/2): {1}".format(attempt, e), "WARN")
@@ -1632,14 +1636,18 @@ def notify_scan_failure(watcher, reason):
 # ======================================================================
 
 def send_test_message():
+    """Send the connection test together with the alert layout and its buttons."""
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     text = ("✅ 메가박스 송도 돌비 알리미 연결 테스트\n\n"
             "{0}\n"
             "이 메시지가 보이면 텔레그램 설정이 정상입니다.\n"
-            "이제 `python megabox_songdo_dolby_alert.py` 로 감시를 시작하세요.").format(now)
-    ok = telegram_send(text)
+            "아래 버튼은 실제 좌석 알림에 함께 오는 예매 버튼입니다.\n"
+            "(테스트이므로 버튼은 예매 첫 화면을 열기만 합니다.)").format(now)
+    buttons = booking_buttons(CONFIG["BOOKING_URL"], CONFIG["BOOKING_URL"] + "/timetable")
+    ok = telegram_send(text, buttons=buttons)
     if ok:
-        log("test message sent. Check telegram.")
+        log("test message sent (with {0} booking button(s)). Check telegram.".format(
+            len((buttons or [[]])[0])))
     else:
         log("test message failed. Check the README setup steps.", "ERROR")
     return ok
