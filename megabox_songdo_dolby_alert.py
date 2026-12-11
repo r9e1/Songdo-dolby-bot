@@ -88,7 +88,8 @@ CONFIG = {
     "POLL_MAX_SEC": 75,           # stage 1 maximum interval (sec)
     "DATES_PER_CYCLE": 2,         # dates per sweep (0 = all open dates; more requests)
     "MIN_API_GAP_SEC": 2.5,       # minimum gap between API calls (sec)
-    "DEEP_SCAN_MINUTES": 25,      # re-read the seat map this often even without change (min)
+    "API_GAP_JITTER": 0.6,        # random extra wait on top of the gap (0.6 = up to +60%)
+    "DEEP_SCAN_MINUTES": 9,       # re-read the seat map this often even without change (min)
     "ALERT_ON_FIRST_SCAN": "priority",  # first sweep alert: all / priority / none
     "DATES_REFRESH_MINUTES": 10,  # how often to look for newly opened dates (min)
     "HTTP_TIMEOUT_SEC": 20,       # request timeout
@@ -98,16 +99,18 @@ CONFIG = {
     # ---------- alerts ----------
     "REALERT_MINUTES": 45,        # the same seat is not alerted again inside this window (min)
     "NOTIFY_NEW_DATE": True,      # send one short notice when a new play date opens
-    "ALERT_BUTTONS": True,        # booking buttons under the alert (showtime / date)
+    "FAIL_ALERT_AFTER": 2,        # consecutive failed sweeps before the telegram self-alert
+    "FAIL_ALERT_COOLDOWN_HOURS": 6,   # do not repeat that self-alert inside this window
 
     # ---------- misc ----------
     "LOG_FILE": "",                    # "" = no file logging
     "STATE_FILE": "state.json",        # state carried between runs
-    "BOOKING_URL": "https://www.megabox.co.kr/booking",
-    # Opens the booking window with this showtime already selected (the link the
-    # official booking page itself hands out)
-    "BOOKING_URL_SEAT": "https://www.megabox.co.kr/bookingByPlaySchdlNo",
     "STATE_KEEP_DAYS": 3,               # drop state entries older than this (days)
+
+    # ---------- transport ----------
+    # A Chrome TLS fingerprint on top of plain requests. curl_cffi is used when it
+    # imports; otherwise the script falls back to requests without any change.
+    "TLS_IMPERSONATE": "chrome124",   # "" = plain requests
 
     # ---------- VPN fallback (when the site blocks overseas/cloud IPs) ----------
     # No VPN while a direct connection works; a free VPN Gate tunnel only when blocked.
@@ -279,18 +282,40 @@ class SeatMapUnavailable(ApiError):
     """The seat map came back empty/partial: retry later, never treat as 'no seat'."""
 
 
+def new_http_session():
+    """Return (session, impersonated).
+
+    curl_cffi gives the TLS handshake of a real Chrome, which a WAF can tell apart
+    from a plain python handshake. It is optional: any problem falls back to
+    requests, which is what every earlier run used.
+    """
+    profile = str(CONFIG.get("TLS_IMPERSONATE") or "").strip()
+    if profile:
+        try:
+            from curl_cffi import requests as cffi_requests
+            session = cffi_requests.Session(impersonate=profile)
+            log("tls: curl_cffi impersonate={0}".format(profile))
+            return session, True
+        except Exception as e:
+            log("tls: curl_cffi unavailable ({0}) -> plain requests".format(e), "WARN")
+    return requests.Session(), False
+
+
 class MegaboxClient(object):
     def __init__(self):
-        self.s = requests.Session()
-        self.s.headers.update({
-            "User-Agent": USER_AGENT,
+        self.s, self.impersonated = new_http_session()
+        headers = {
             "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
             "Referer": BASE_URL + "/booking",
             "Origin": BASE_URL,
             "X-Requested-With": "XMLHttpRequest",
             "Accept": "application/json, text/javascript, */*; q=0.01",
             "Content-Type": "application/json; charset=UTF-8",
-        })
+        }
+        if not self.impersonated:
+            # curl_cffi already sends the matching Chrome user agent
+            headers["User-Agent"] = USER_AGENT
+        self.s.headers.update(headers)
         self._last_call = 0.0
         self._warmed = False
         self.cooldown_until = 0.0
@@ -300,6 +325,9 @@ class MegaboxClient(object):
     # ---- internals ----
     def _pace(self):
         gap = float(CONFIG["MIN_API_GAP_SEC"])
+        jitter = float(CONFIG.get("API_GAP_JITTER") or 0)
+        if jitter > 0:
+            gap *= 1.0 + random.uniform(0.0, jitter)
         wait = self._last_call + gap - time.time()
         if wait > 0:
             time.sleep(wait)
@@ -323,7 +351,7 @@ class MegaboxClient(object):
         try:
             r = self.s.post(url, data=json.dumps(payload),
                             timeout=CONFIG["HTTP_TIMEOUT_SEC"])
-        except requests.RequestException as e:
+        except Exception as e:
             # A half-dead keep-alive connection is common on these endpoints:
             # drop the session so the next attempt opens a fresh TLS connection.
             self.reset_session()
@@ -351,12 +379,12 @@ class MegaboxClient(object):
 
     def reset_session(self):
         """Throw the cookies away so the next call starts a clean session."""
+        headers = dict(self.s.headers)
         try:
             self.s.close()
         except Exception:
             pass
-        headers = dict(self.s.headers)
-        self.s = requests.Session()
+        self.s, _ = new_http_session()
         self.s.headers.update(headers)
         self._warmed = False
 
@@ -536,7 +564,7 @@ def telegram_check():
         return False
 
 
-def telegram_send(text, silent=False, buttons=None):
+def telegram_send(text, silent=False):
     token = CONFIG.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = str(CONFIG.get("TELEGRAM_CHAT_ID", "")).strip()
     if not token or not chat_id:
@@ -551,8 +579,6 @@ def telegram_send(text, silent=False, buttons=None):
         "disable_web_page_preview": True,
         "disable_notification": silent,
     }
-    if buttons:
-        payload["reply_markup"] = json.dumps({"inline_keyboard": buttons})
     for attempt in (1, 2):
         try:
             r = requests.post(url, data=payload, timeout=15)
@@ -561,10 +587,6 @@ def telegram_send(text, silent=False, buttons=None):
                 return True
             log("telegram send failed: {0}".format(j.get("description")), "ERROR")
             gh_annotate("telegram send failed: {0}".format(j.get("description")))
-            if buttons:
-                # Never lose an alert over the buttons: send it as plain text.
-                log("retrying the alert without the booking buttons", "WARN")
-                return telegram_send(text, silent=silent, buttons=None)
             return False
         except Exception as e:
             log("telegram send exception({0}/2): {1}".format(attempt, e), "WARN")
@@ -572,19 +594,7 @@ def telegram_send(text, silent=False, buttons=None):
     return False
 
 
-def booking_buttons(web_url, alt_url=None, alt_label="🗓 날짜로 열기"):
-    """Inline buttons that open the booking window (this showtime / this date)."""
-    if not CONFIG.get("ALERT_BUTTONS", True):
-        return []
-    row = []
-    if web_url:
-        row.append({"text": "🎟 예매창 열기", "url": web_url})
-    if alt_url:
-        row.append({"text": alt_label, "url": alt_url})
-    return [row] if row else []
-
-
-def deliver_alert(text, buttons=None, schdl_no="", before=None):
+def deliver_alert(text, schdl_no="", before=None):
     """Send now, or hold while the VPN tunnel is up and send after it ends.
 
     Returns "sent", "queued" or "failed".
@@ -592,12 +602,11 @@ def deliver_alert(text, buttons=None, schdl_no="", before=None):
     if TELEGRAM_DEFERRED["active"]:
         TELEGRAM_DEFERRED["queue"].append({
             "text": text,
-            "buttons": buttons,
             "schdl_no": str(schdl_no or ""),
             "before": set(before or ()),
         })
         return "queued"
-    return "sent" if telegram_send(text, buttons=buttons) else "failed"
+    return "sent" if telegram_send(text) else "failed"
 
 
 # ======================================================================
@@ -619,6 +628,7 @@ class Watcher(object):
         self.meta = {}             # playSchdlNo -> showtime info (for the message)
         self.seat_fail = {}        # playSchdlNo -> consecutive failures
         self.vpn_fail_notified_at = 0.0   # last scan-failure notice sent (epoch)
+        self.fail_streak = 0              # consecutive failed sweeps
         self.pending_notice = set()       # new dates not announced yet (no showtime seen)
         self.stats = {"dates": 0, "showtimes": 0, "found": 0, "sent": 0, "failed": 0}
 
@@ -664,6 +674,7 @@ class Watcher(object):
             self.last_seat_check = dict((str(k), float(v))
                                         for k, v in (st.get("last_seat_check") or {}).items())
             self.vpn_fail_notified_at = float(st.get("vpn_fail_notified_at") or 0)
+            self.fail_streak = int(st.get("fail_streak") or 0)
             self.pending_notice = set(str(d) for d in (st.get("pending_notice") or []))
             mv = str(st.get("movie_no") or "").strip()
             if mv and not str(CONFIG.get("MOVIE_NO") or "").strip():
@@ -680,6 +691,58 @@ class Watcher(object):
             self.alerted_at = {}
             self.last_seat_check = {}
             self.pending_notice = set()
+
+    # ---------- self health (scan failed / recovered) ----------
+    def note_scan_failure(self, reason):
+        """Count failed sweeps and raise one telegram alert past the threshold.
+
+        A dead monitor that says nothing looks exactly like a quiet night, so a
+        run of failures has to speak up - at most once per cooldown window.
+        """
+        self.fail_streak = int(self.fail_streak or 0) + 1
+        log("scan failure {0}: {1}".format(self.fail_streak, reason), "WARN")
+        try:
+            limit = max(1, int(CONFIG.get("FAIL_ALERT_AFTER") or 2))
+        except (TypeError, ValueError):
+            limit = 2
+        try:
+            cooldown = max(1, float(CONFIG.get("FAIL_ALERT_COOLDOWN_HOURS") or 6)) * 3600
+        except (TypeError, ValueError):
+            cooldown = 6 * 3600
+        now = time.time()
+        last = float(self.vpn_fail_notified_at or 0)
+        if self.fail_streak < limit:
+            return False
+        if last and (now - last) < cooldown:
+            log("scan-failure alert throttled (last notice {0})".format(
+                datetime.fromtimestamp(last).strftime("%m-%d %H:%M")), "INFO")
+            return False
+        text = ("⚠️ 송도 돌비 알리미 점검 실패\n\n"
+                "연속 {0}회 점검에 성공하지 못했습니다.\n"
+                "사유: {1}\n\n"
+                "10분마다 다시 시도하고, 자리가 나면 바로 알려드릴게요.").format(
+            self.fail_streak, reason)
+        if deliver_alert(text) == "failed":
+            return False
+        self.vpn_fail_notified_at = now
+        self.save_state()
+        return True
+
+    def note_scan_success(self):
+        """Say once that the sweeps are working again, after an alerted failure."""
+        had = int(self.fail_streak or 0)
+        alerted = bool(self.vpn_fail_notified_at)
+        self.fail_streak = 0
+        if not (had and alerted):
+            return False
+        self.vpn_fail_notified_at = 0.0
+        text = ("✅ 송도 돌비 알리미 정상 복구\n\n"
+                "연속 {0}회 실패 뒤에 다시 점검에 성공했습니다.\n"
+                "계속 감시합니다.").format(had)
+        ok = deliver_alert(text) != "failed"
+        log("scan recovered after {0} failure(s)".format(had))
+        self.save_state()
+        return ok
 
     def prune_state(self):
         """Forget showtimes whose date is over so state.json stays small."""
@@ -711,6 +774,7 @@ class Watcher(object):
             "alerted_at": self.alerted_at,
             "last_seat_check": self.last_seat_check,
             "vpn_fail_notified_at": self.vpn_fail_notified_at,
+            "fail_streak": self.fail_streak,
             "pending_notice": sorted(self.pending_notice),
         }
         tmp = path + ".tmp"
@@ -818,9 +882,7 @@ class Watcher(object):
                 "🎬 {1}\n\n"
                 "좌석이 열리는 대로 목표 자리가 나오면 바로 알려드릴게요.").format(
             days, CONFIG["MOVIE_KEYWORD"])
-        date_web = "{0}?rpstMovieNo={1}&brchNo1={2}&playDe={3}".format(
-            CONFIG["BOOKING_URL"], self.movie_no, CONFIG["BRCH_NO"], sorted(dates)[0])
-        result = deliver_alert(text, booking_buttons(date_web, None))
+        result = deliver_alert(text)
         log("new-date notice: {0} ({1})".format(days, result))
 
     def pick_dates(self):
@@ -909,12 +971,11 @@ class Watcher(object):
             lines.append("🎯 송도 돌비 목표 좌석 발견")
         lines.append("")
         lines.append("📅 {0}  {1}~{2}".format(fmt_de(meta.get("playDe")), start, end))
-        lines.append("🎬 {0}".format(meta.get("movieNm")))
-        lines.append("🏛 {0} · {1}".format(meta.get("theabExpoNm"), meta.get("playKindNm")))
+        lines.append("🎬 {0} · {1}".format(meta.get("movieNm"), meta.get("theabExpoNm")))
         lines.append("💺 잔여 {0}석 / 전체 {1}석".format(
             meta.get("restSeatCnt"), meta.get("totSeatCnt")))
         lines.append("")
-        lines.append("⭐ 목표 좌석 (F~K열 10~16번)")
+        lines.append("⭐ F~K열 10~16번")
         if prio:
             lines.append("   ★ 정중앙: " + ", ".join(prio))
         if normal:
@@ -930,16 +991,11 @@ class Watcher(object):
         elif prio:
             lines.append("")
             lines.append("✅ H~J열 11~14번(정중앙)이 포함돼 있어요. 지금 바로 잡으세요!")
-        lines.append("")
-        lines.append("🎟 {0}".format(meta.get("deep_link") or CONFIG["BOOKING_URL"]))
-        if meta.get("deep_link_date"):
-            lines.append("🗓 {0}".format(meta["deep_link_date"]))
         return "\n".join(lines)
 
     def alert(self, meta, targets, new_seats, before=None):
         text = self.build_message(meta, targets, new_seats)
-        buttons = booking_buttons(meta.get("deep_link"), meta.get("deep_link_date"))
-        result = deliver_alert(text, buttons,
+        result = deliver_alert(text,
                                schdl_no=str(meta.get("playSchdlNo") or ""),
                                before=before)
         seat_text = ", ".join("{0}{1}".format(r, n) for r, n in targets)
@@ -972,8 +1028,6 @@ class Watcher(object):
             total = int(item.get("totSeatCnt"))
         except (TypeError, ValueError):
             total = 0
-        params = "rpstMovieNo={0}&brchNo1={1}&playDe={2}".format(
-            self.movie_no, CONFIG["BRCH_NO"], item.get("playDe"))
         return {
             "playSchdlNo": schdl_no,
             "playDe": item.get("playDe"),
@@ -984,8 +1038,6 @@ class Watcher(object):
             "playKindNm": html.unescape(str(item.get("playKindNm") or "")),
             "restSeatCnt": rest,
             "totSeatCnt": total,
-            "deep_link": "{0}?playSchdlNo={1}".format(CONFIG["BOOKING_URL_SEAT"], schdl_no),
-            "deep_link_date": "{0}?{1}".format(CONFIG["BOOKING_URL"], params),
         }
 
     def handle_showtime(self, item, is_first_sweep):
@@ -1080,6 +1132,10 @@ class Watcher(object):
             return True
 
         dates = self.pick_dates()
+        # New dates first, then the newest date: that tail is where an opening appears
+        # first, so a sweep cut short still covered the useful end.
+        dates = sorted(dates, key=lambda d: (0 if d in self.pending_notice else 1,
+                                             -int(d) if str(d).isdigit() else 0))
         did_work = False
         for play_de in dates:
             # first=N with a date: the answer is the showtime list of that date
@@ -1096,6 +1152,10 @@ class Watcher(object):
             if play_de in self.pending_notice:
                 self.pending_notice.discard(play_de)
                 self.notify_new_dates([play_de])
+            # New showtimes and the next one to start first: the same reason.
+            eligible.sort(key=lambda x: (
+                0 if self.prev_rest.get(str(x.get("playSchdlNo"))) is None else 1,
+                hhmm_to_minutes(x.get("playStartTime")) or 0))
             summary = ", ".join(
                 "{0}({1} seats)".format(fmt_hhmm(x.get("playStartTime")), x.get("restSeatCnt"))
                 for x in sorted(eligible, key=lambda y: hhmm_to_minutes(y.get("playStartTime")) or 0))
@@ -1612,7 +1672,7 @@ def flush_deferred_alerts(watcher=None):
     log("VPN window closed -> sending {0} queued alert(s) over the normal route".format(len(queue)))
     sent = failed = 0
     for it in queue:
-        if telegram_send(it["text"], buttons=it.get("buttons")):
+        if telegram_send(it["text"]):
             sent += 1
         else:
             failed += 1
@@ -1625,41 +1685,19 @@ def flush_deferred_alerts(watcher=None):
     return sent, failed
 
 
-def notify_scan_failure(watcher, reason):
-    """When scanning is impossible, notify at most every 6 hours (silence is not ok)."""
-    now = time.time()
-    last = float(getattr(watcher, "vpn_fail_notified_at", 0) or 0)
-    if now - last < 6 * 3600:
-        log("scan-failure notice is sent at most every 6 hours (last: {0})".format(
-            datetime.fromtimestamp(last).strftime("%m-%d %H:%M") if last else "none"))
-        return False
-    text = ("⚠️ 송도 돌비 알리미 점검 실패\n\n"
-            "사유: {0}\n\n"
-            "10분마다 다시 시도합니다. 자리가 나면 바로 알려드릴게요.").format(reason)
-    if telegram_send(text):
-        watcher.vpn_fail_notified_at = now
-        watcher.save_state()
-        return True
-    return False
-
-
 # ======================================================================
 # 7) main
 # ======================================================================
 
 def send_test_message():
-    """Send the connection test together with the alert layout and its buttons."""
+    """Send the telegram connection test."""
     now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     text = ("✅ 메가박스 송도 돌비 알리미 연결 테스트\n\n"
             "{0}\n"
-            "이 메시지가 보이면 텔레그램 설정이 정상입니다.\n"
-            "아래 버튼은 실제 좌석 알림에 함께 오는 예매 버튼입니다.\n"
-            "(테스트이므로 버튼은 예매 첫 화면을 열기만 합니다.)").format(now)
-    buttons = booking_buttons(CONFIG["BOOKING_URL"], CONFIG["BOOKING_URL"] + "/timetable")
-    ok = telegram_send(text, buttons=buttons)
+            "이 메시지가 보이면 텔레그램 설정이 정상입니다.").format(now)
+    ok = telegram_send(text)
     if ok:
-        log("test message sent (with {0} booking button(s)). Check telegram.".format(
-            len((buttons or [[]])[0])))
+        log("test message sent. Check telegram.")
     else:
         log("test message failed. Check the README setup steps.", "ERROR")
     return ok
@@ -1698,8 +1736,10 @@ def main():
         fmt_hhmm(CONFIG["START_TIME_MIN"]), fmt_hhmm(CONFIG["START_TIME_MAX"]),
         " + late shows after midnight (24:30 etc.)" if CONFIG["INCLUDE_AFTER_MIDNIGHT"] else "",
         CONFIG["POLL_MIN_SEC"], CONFIG["POLL_MAX_SEC"]))
-    log("alerts: re-alert of the same seat after {0} min / new-date notice {1}".format(
-        CONFIG["REALERT_MINUTES"], "on" if CONFIG.get("NOTIFY_NEW_DATE", True) else "off"))
+    log("alerts: re-alert of the same seat after {0} min / new-date notice {1} / "
+        "failure alert after {2} failed sweep(s)".format(
+            CONFIG["REALERT_MINUTES"], "on" if CONFIG.get("NOTIFY_NEW_DATE", True) else "off",
+            CONFIG.get("FAIL_ALERT_AFTER", 2)))
     dpm = int(CONFIG["DATES_PER_CYCLE"])
     log("dates per sweep: {0}{1}".format(
         dpm if dpm > 0 else "all", "" if dpm > 0 else " (many requests)"))
@@ -1718,7 +1758,7 @@ def main():
             log("site unavailable: {0}".format(bypass.detail), "ERROR")
             gh_annotate("site access failed + VPN fallback failed: {0}".format(bypass.detail))
             gh_summary("### sweep failed\n\n- network: {0}\n".format(bypass.summary_text()))
-            notify_scan_failure(watcher, bypass.detail)
+            watcher.note_scan_failure(bypass.detail or "site unreachable")
             return 2
 
         # Resolve the movie code
@@ -1732,7 +1772,7 @@ def main():
         else:
             log("could not resolve the movie code. Check the network/settings.", "ERROR")
             gh_annotate("Movie code could not be resolved (check MOVIE_KEYWORD).")
-            notify_scan_failure(watcher, "영화 코드를 찾지 못했습니다 ({0})".format(CONFIG["MOVIE_KEYWORD"]))
+            watcher.note_scan_failure("영화 코드를 찾지 못했습니다 ({0})".format(CONFIG["MOVIE_KEYWORD"]))
             return 1
 
         log("watch started (Ctrl+C to stop)")
@@ -1775,7 +1815,9 @@ def main():
                             bypass.summary_text()))
                     if not did_work:
                         log("--once: the sweep did not complete (server error/blocked).", "ERROR")
+                        watcher.note_scan_failure("점검이 한 날짜도 끝내지 못했습니다")
                         return 2
+                    watcher.note_scan_success()
                     log("--once: swept once, exiting")
                     return 0
 
