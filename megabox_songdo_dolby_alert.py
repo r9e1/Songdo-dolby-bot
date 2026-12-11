@@ -74,6 +74,7 @@ CONFIG = {
     "START_TIME_MAX": "2359",     # up to 23:59
     "INCLUDE_AFTER_MIDNIGHT": True,   # True = also watch late shows after midnight (24:30)
     "BOOKING_CLOSE_MINUTES": 20,      # ignore a showtime that starts inside this window (min)
+    "SOFT_DEADLINE_SEC": 130,         # stop a sweep this long after it started, finish next run
 
     # ---------- target seats ----------
     # Seat names as shown on screen (e.g. H14 -> row H, number 14)
@@ -1515,6 +1516,15 @@ class Watcher(object):
 
     # ---------- one sweep ----------
     def cycle(self, is_first_sweep=False):
+        # A sweep never runs past this: the rest is picked up by the next run,
+        # and everything found so far is already sent and saved.
+        deadline_at = 0.0
+        try:
+            soft = float(CONFIG.get("SOFT_DEADLINE_SEC") or 0)
+        except (TypeError, ValueError):
+            soft = 0
+        if soft > 0:
+            deadline_at = time.time() + soft
         if not self.c.ok():
             return False
         self.stats = {"dates": 0, "showtimes": 0, "found": 0, "sent": 0, "failed": 0}
@@ -1530,10 +1540,25 @@ class Watcher(object):
         dates = sorted(dates, key=lambda d: (0 if d in self.pending_notice else 1,
                                              -int(d) if str(d).isdigit() else 0))
         did_work = False
+        ok_dates = 0
+        last_error = None
         for play_de in dates:
+            if deadline_at and time.time() > deadline_at:
+                left = len(dates) - ok_dates
+                log("soft deadline reached -> {0} date(s) move to the next run".format(left), "WARN")
+                gh_annotate("Soft deadline: {0} date(s) left for the next run".format(left), "warning")
+                break
             # first=N with a date: the answer is the showtime list of that date
             # (with first=Y the server only fills the date list, per the page payload)
-            items, _, _ = self.c.schedule(play_de, self.movie_no)
+            try:
+                items, _, _ = self.c.schedule(play_de, self.movie_no)
+            except ApiError as e:
+                # Keep the state of this date untouched: a failed read must never
+                # look like "the seats are gone", which would re-alert next time.
+                last_error = e
+                log("{0}: schedule read failed ({1}) - state kept".format(fmt_de(play_de), e), "WARN")
+                continue
+            ok_dates += 1
             self.stats["dates"] += 1
             eligible = [x for x in items if self.eligible(x)]
             self.stats["showtimes"] += len(eligible)
@@ -1562,6 +1587,8 @@ class Watcher(object):
             did_work = True
         if did_work:
             self.maybe_heartbeat()
+        if not ok_dates and last_error is not None:
+            raise last_error      # nothing was read at all -> backoff / failure alert
         return did_work
 
 
