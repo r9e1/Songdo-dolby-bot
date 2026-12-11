@@ -129,6 +129,9 @@ CONFIG = {
     "VPN_PREFLIGHT_TIMEOUT_SEC": 5,    # direct-connection probe timeout (sec)
     "VPN_CONNECT_WAIT_SEC": 15,        # connect wait per VPN server (sec)
     "VPN_MAX_SERVERS": 15,             # number of servers tried in order
+    "VPN_PROBE_TIMEOUT_SEC": 0.9,      # TCP connect probe per candidate before openvpn
+    "VPN_BLACKLIST_HOURS": 3,          # skip a failed server IP for this long
+    "VPN_MIRRORS": "",                 # extra VPN list urls (comma separated)
     "VPN_DEADLINE_SEC": 300,           # VPN setup budget (sec), inside the 8 min job limit
 }
 
@@ -573,7 +576,7 @@ def telegram_check():
         return False
 
 
-def telegram_send(text, silent=False):
+def telegram_send(text):
     token = CONFIG.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = str(CONFIG.get("TELEGRAM_CHAT_ID", "")).strip()
     if not token or not chat_id:
@@ -586,7 +589,6 @@ def telegram_send(text, silent=False):
         "chat_id": chat_id,
         "text": text,
         "disable_web_page_preview": True,
-        "disable_notification": silent,
     }
     for attempt in (1, 2):
         try:
@@ -721,7 +723,7 @@ def render_seat_map(seats, meta, s_rows, s_lo, s_hi, t_rows, t_lo, t_hi):
     return buf.getvalue()
 
 
-def telegram_send_photo(caption, photo, silent=False):
+def telegram_send_photo(caption, photo):
     """sendPhoto with the summary as caption; falls back to text on any error."""
     token = CONFIG.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = str(CONFIG.get("TELEGRAM_CHAT_ID", "")).strip()
@@ -731,8 +733,7 @@ def telegram_send_photo(caption, photo, silent=False):
     text = caption if len(caption) <= 1024 else caption[:1000].rstrip() + "\n…"
     try:
         r = requests.post(url, timeout=25,
-                          data={"chat_id": chat_id, "caption": text,
-                                "disable_notification": silent},
+                          data={"chat_id": chat_id, "caption": text},
                           files={"photo": ("seatmap.png", photo, "image/png")})
         if r.json().get("ok"):
             return True
@@ -740,10 +741,10 @@ def telegram_send_photo(caption, photo, silent=False):
             r.json().get("description")), "WARN")
     except Exception as e:
         log("telegram sendPhoto exception: {0} (sending text only)".format(e), "WARN")
-    return telegram_send(caption, silent=silent)
+    return telegram_send(caption)
 
 
-def deliver_alert(text, schdl_no="", before=None, photo=None, silent=False):
+def deliver_alert(text, schdl_no="", before=None, photo=None):
     """Send now, or hold while the VPN tunnel is up and send after it ends.
 
     Returns "sent", "queued" or "failed".
@@ -754,12 +755,11 @@ def deliver_alert(text, schdl_no="", before=None, photo=None, silent=False):
             "schdl_no": str(schdl_no or ""),
             "before": set(before or ()),
             "photo": photo,
-            "silent": silent,
         })
         return "queued"
     if photo:
-        return "sent" if telegram_send_photo(text, photo, silent=silent) else "failed"
-    return "sent" if telegram_send(text, silent=silent) else "failed"
+        return "sent" if telegram_send_photo(text, photo) else "failed"
+    return "sent" if telegram_send(text) else "failed"
 
 
 # ======================================================================
@@ -796,6 +796,8 @@ class Watcher(object):
         self.s_seat_lo = int(CONFIG.get("S_CLASS_SEAT_MIN") or 0)
         self.s_seat_hi = int(CONFIG.get("S_CLASS_SEAT_MAX") or 0)
         self.last_notice_at = 0.0     # last telegram message of any kind (epoch)
+        self.vpn_blacklist = {}       # failed vpn server ip -> epoch when it may be used again
+        self.vpn_preferred_ip = ""    # vpn server that worked last time
         self.started_at = time.time()
         self.sweep_summary = []       # [(playDe, start, rest, total)] of the last sweep
 
@@ -835,6 +837,9 @@ class Watcher(object):
             self.vpn_fail_notified_at = float(st.get("vpn_fail_notified_at") or 0)
             self.fail_streak = int(st.get("fail_streak") or 0)
             self.last_notice_at = float(st.get("last_notice_at") or 0)
+            self.vpn_blacklist = dict((str(k), float(v or 0))
+                                      for k, v in (st.get("vpn_blacklist") or {}).items())
+            self.vpn_preferred_ip = str(st.get("vpn_preferred_ip") or "")
             self.pending_notice = set(str(d) for d in (st.get("pending_notice") or []))
             mv = str(st.get("movie_no") or "").strip()
             if mv and not str(CONFIG.get("MOVIE_NO") or "").strip():
@@ -938,7 +943,7 @@ class Watcher(object):
             if len(rows) > 8:
                 lines.append("… 외 {0}회차".format(len(rows) - 8))
         text = "\n".join(lines)
-        result = deliver_alert(text, silent=True)
+        result = deliver_alert(text)
         if result == "failed":
             return False
         self.mark_notice()
@@ -978,6 +983,8 @@ class Watcher(object):
             "vpn_fail_notified_at": self.vpn_fail_notified_at,
             "fail_streak": self.fail_streak,
             "last_notice_at": self.last_notice_at,
+            "vpn_blacklist": self.vpn_blacklist,
+            "vpn_preferred_ip": self.vpn_preferred_ip,
             "pending_notice": sorted(self.pending_notice),
         }
         tmp = path + ".tmp"
@@ -999,6 +1006,51 @@ class Watcher(object):
 
     def is_s_class(self, row, no):
         return row in self.s_rows and self.s_seat_lo <= no <= self.s_seat_hi
+
+    @staticmethod
+    def _horz(seat):
+        """Horizontal position of a seat, whatever the field is called."""
+        for key in ("horzCoor", "horzCoorVal", "seatHorzCoor", "horzCoorNm",
+                    "xCoor", "seatXcoor", "horzPos"):
+            val = seat.get(key)
+            if val in (None, ""):
+                continue
+            try:
+                return float(val)
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    def seats_are_adjacent(self, row, no_a, no_b, seat_index):
+        """True when two neighbouring seat numbers really sit next to each other.
+
+        A row can carry a gap (aisle or a skipped number) between n and n+1, so a
+        consecutive number is not proof of a 2-seat pair. Coordinates decide when
+        the seat map carries them; otherwise a missing seat number between the two
+        is treated as a gap.
+        """
+        if abs(int(no_b) - int(no_a)) != 1:
+            return False
+        row_seats = [k for k in seat_index if k[0] == row]
+        if not row_seats:
+            return True
+        if not (row, no_a) in seat_index or not (row, no_b) in seat_index:
+            return False
+        a = self._horz(seat_index[(row, no_a)])
+        b = self._horz(seat_index[(row, no_b)])
+        if a is not None and b is not None:
+            steps = []
+            by_no = dict((k[1], self._horz(seat_index[k])) for k in row_seats
+                         if self._horz(seat_index[k]) is not None)
+            for no in sorted(by_no):
+                if no + 1 in by_no and not (no == min(no_a, no_b)):
+                    steps.append(abs(by_no[no + 1] - by_no[no]))
+            if steps:
+                steps.sort()
+                typical = steps[len(steps) // 2]
+                if typical > 0 and abs(b - a) > typical * 1.5:
+                    return False      # a real gap between the two seats
+        return True
 
     def mark_notice(self):
         self.last_notice_at = time.time()
@@ -1145,7 +1197,7 @@ class Watcher(object):
         return found
 
     # ---------- alerts ----------
-    def build_message(self, meta, targets, new_seats):
+    def build_message(self, meta, targets, new_seats, seat_index=None):
         s_class, prio, normal = [], [], []
         for r, n in targets:
             name = "{0}{1}".format(r, n)
@@ -1161,7 +1213,8 @@ class Watcher(object):
         for i in range(len(targets) - 1):
             r1, n1 = targets[i]
             r2, n2 = targets[i + 1]
-            if r1 == r2 and n2 == n1 + 1:
+            if r1 == r2 and n2 == n1 + 1 and (
+                    seat_index is None or self.seats_are_adjacent(r1, n1, n2, seat_index)):
                 label = "{0}{1}+{0}{2}".format(r1, n1, n2)
                 if self.is_s_class(r1, n1) and self.is_s_class(r2, n2):
                     pairs_s.append(label)
@@ -1184,9 +1237,12 @@ class Watcher(object):
             rest, total = 0, 0
         scarce = total > 0 and (float(rest) / total) <= 0.30
 
+        bulk = len(new_seats or []) >= 4
         lines = []
         if pairs_s:
             lines.append("🏅 송도 돌비 S급 2연석!")
+        elif bulk:
+            lines.append("🚨 송도 돌비 보류석 대량 방출!")
         elif scarce:
             lines.append("🚨 송도 돌비 취소표 발견!")
         else:
@@ -1209,6 +1265,8 @@ class Watcher(object):
         if new_seats:
             lines.append("")
             lines.append("🆕 새로 뜬 좌석: " + ", ".join(new_seats))
+            if bulk:
+                lines.append("🚨 한 번에 {0}석이 풀렸습니다 (보류석 방출 가능)".format(len(new_seats)))
         if pairs_s:
             lines.append("")
             lines.append("✅ {0} S급 2연석입니다. 두 자리로 바로 잡으세요!".format(best_pair))
@@ -1221,7 +1279,13 @@ class Watcher(object):
         return "\n".join(lines)
 
     def alert(self, meta, targets, new_seats, before=None, seats=None):
-        text = self.build_message(meta, targets, new_seats)
+        seat_index = {}
+        for x in seats or []:
+            try:
+                seat_index[(str(x.get("rowNm") or "").strip().upper(), int(x.get("seatNo")))] = x
+            except (TypeError, ValueError):
+                continue
+        text = self.build_message(meta, targets, new_seats, seat_index=seat_index or None)
         photo = None
         if CONFIG.get("SEAT_MAP_IMAGE", True) and seats:
             photo = render_seat_map(
@@ -1419,6 +1483,12 @@ class Watcher(object):
 
 VPNOGATE_API = "https://www.vpngate.net/api/iphone/"
 
+# Read only when the official api fails or answers empty
+VPNGATE_MIRRORS = (
+    "https://openmili.github.io/aimili-vpngate/vpngate.csv",
+    "https://raw.githubusercontent.com/fdciabdul/Vpngate-Scraper-API/main/json/data.json",
+)
+
 # Alerts raised during the VPN window (sent after the VPN is down)
 TELEGRAM_DEFERRED = {"active": False, "queue": []}
 
@@ -1547,10 +1617,117 @@ def parse_vpngate_csv(text):
     return out
 
 
+def tcp_probe(ip, port, timeout=0.9):
+    """Seconds to open a TCP connection to ip:port, or None when it is dead."""
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    sock.settimeout(float(timeout))
+    t0 = time.time()
+    try:
+        sock.connect((str(ip), int(port)))
+        return round(time.time() - t0, 3)
+    except Exception:
+        return None
+    finally:
+        try:
+            sock.close()
+        except Exception:
+            pass
+
+
+def probe_candidates(servers, timeout=0.9, workers=10):
+    """TCP-ready servers first (fastest first); udp candidates keep their score order.
+
+    Only tcp entries can be probed - a tcp connect to a udp-only port always
+    fails - so udp entries stay in the list behind the probed ones.
+    """
+    from concurrent.futures import ThreadPoolExecutor
+    tcp = [x for x in servers if str(x.get("proto") or "").lower() == "tcp"]
+    udp = [x for x in servers if str(x.get("proto") or "").lower() != "tcp"]
+    alive = []
+    if tcp:
+        with ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
+            jobs = [(x, pool.submit(tcp_probe, x["ip"], x["port"], timeout)) for x in tcp]
+            for server, job in jobs:
+                try:
+                    ms = job.result()
+                except Exception:
+                    ms = None
+                if ms is not None:
+                    alive.append((ms, server))
+    alive.sort(key=lambda t: t[0])
+    dead = len(tcp) - len(alive)
+    if dead:
+        log("vpn probe: {0} of {1} tcp server(s) did not answer in {2}s".format(
+            dead, len(tcp), timeout), "INFO")
+    ordered = [x for _, x in alive] + udp
+    for ms, server in alive[:5]:
+        log("vpn probe ok {0}:{1} in {2}s".format(server["ip"], server["port"], ms), "DEBUG")
+    return ordered
+
+
+def parse_vpngate_json(text):
+    """KR servers out of a json mirror (whatever key names it uses)."""
+    try:
+        rows = json.loads(text)
+    except Exception:
+        return []
+    if isinstance(rows, dict):
+        for key in ("data", "servers", "result", "list"):
+            if isinstance(rows.get(key), list):
+                rows = rows[key]
+                break
+    if not isinstance(rows, list):
+        return []
+    out = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        low = {str(k).lower(): v for k, v in row.items()}
+        country = str(low.get("countryshort") or low.get("country") or low.get("country_code") or "")
+        if country and "kr" not in country.lower() and "korea" not in country.lower():
+            continue
+        cfg_b64 = ""
+        for key, val in low.items():
+            if "config" in key and isinstance(val, str) and len(val) > 100:
+                cfg_b64 = val.strip()
+                break
+        if not cfg_b64:
+            continue
+        try:
+            cfg = base64.b64decode(cfg_b64 + "=" * (-len(cfg_b64) % 4)).decode("utf-8", "replace")
+        except Exception:
+            continue
+        if "remote " not in cfg or "BEGIN CERTIFICATE" not in cfg:
+            continue
+        ip = str(low.get("ip") or low.get("ip_addr") or low.get("hostname") or "").strip()
+        port = str(low.get("port") or "").strip()
+        proto = ""
+        for cl in cfg.splitlines():
+            cl = cl.strip()
+            if cl.startswith("remote ") and " " in cl:
+                parts = cl.split()
+                if len(parts) >= 3:
+                    ip, port = parts[1], parts[2]
+            elif cl.startswith("proto "):
+                proto = cl.split()[1]
+        if not ip or not port:
+            continue
+        try:
+            score = int(str(low.get("score") or 0).strip() or 0)
+        except (TypeError, ValueError):
+            score = 0
+        out.append({"name": str(low.get("name") or low.get("hostname") or ip),
+                    "ip": ip, "listed_ip": ip, "score": score, "ping": 0,
+                    "speed": 0, "sessions": 0, "port": port, "proto": proto, "cfg": cfg})
+    out.sort(key=lambda x: x["score"], reverse=True)
+    return out
+
+
 class VpnBypass(object):
     """Fall back to a free VPN for the site host only, when direct access is blocked."""
 
-    def __init__(self):
+    def __init__(self, watcher=None):
+        self.watcher = watcher
         self.mode = "none"      # none / direct / vpn / failed
         self.ok = False
         self.detail = ""
@@ -1634,6 +1811,7 @@ class VpnBypass(object):
             ok, why = self.connect(s)
             self.attempts.append({"name": s["name"], "ip": s["ip"], "ok": ok,
                                   "why": why, "seconds": round(time.time() - t0, 1)})
+            self._remember(s, ok)
             if not ok:
                 log("  connect failed: {0} ({1:.1f}s)".format(why, time.time() - t0), "WARN")
                 self.teardown()
@@ -1641,6 +1819,7 @@ class VpnBypass(object):
 
             self._log_isolation()
             if probe_tcp(self.host, 6):
+                self._remember(s, True)
                 self.mode, self.ok = "vpn", True
                 self.detail = "via {0} ({1})".format(s["name"], s["ip"])
                 log("site reachable - VPN route confirmed ({0})".format(self.detail))
@@ -1704,18 +1883,78 @@ class VpnBypass(object):
             return False
         return True
 
+    def _urls(self):
+        urls = [VPNOGATE_API]
+        urls += list(VPNGATE_MIRRORS)
+        raw = str(CONFIG.get("VPN_MIRRORS") or "")
+        urls += [x.strip() for x in raw.split(",") if x.strip()]
+        return urls
+
     def fetch_servers(self):
-        try:
-            r = requests.get(VPNOGATE_API, timeout=25, headers={"User-Agent": USER_AGENT})
-            r.raise_for_status()
-            text = r.text
-        except Exception as e:
-            log("VPN Gate list fetch failed: {0}".format(e), "WARN")
+        servers = []
+        for url in self._urls():
+            try:
+                r = requests.get(url, timeout=25, headers={"User-Agent": USER_AGENT})
+                r.raise_for_status()
+                text = r.text
+            except Exception as e:
+                log("vpn list fetch failed ({0}): {1}".format(url.split("/")[2], e), "WARN")
+                continue
+            servers = parse_vpngate_csv(text) or parse_vpngate_json(text)
+            if servers:
+                if url != VPNOGATE_API:
+                    log("vpn list came from the mirror {0}".format(url.split("/")[2]))
+                break
+            log("vpn list empty from {0} -> next source".format(url.split("/")[2]), "WARN")
+
+        if not servers:
             return []
-        servers = parse_vpngate_csv(text)
         n = max(1, int(CONFIG["VPN_MAX_SERVERS"]))
-        log("VPN Gate: {0} servers found (trying the top {1} in order)".format(len(servers), min(n, len(servers))))
+        servers = servers[:max(n, int(n * 1.5))]
+        servers = self._apply_memory(servers)
+        servers = probe_candidates(servers, float(CONFIG.get("VPN_PROBE_TIMEOUT_SEC") or 0.9))
+        log("VPN Gate: {0} server(s) to try (probed first)".format(len(servers[:n])))
         return servers[:n]
+
+    # ---- blacklist / preferred server, kept in state.json ----
+    def _memory(self):
+        if self.watcher is None:
+            return {}, ""
+        return (dict(getattr(self.watcher, "vpn_blacklist", {}) or {}),
+                str(getattr(self.watcher, "vpn_preferred_ip", "") or ""))
+
+    def _apply_memory(self, servers):
+        blacklist, preferred = self._memory()
+        now = time.time()
+        blacklist = {ip: float(exp or 0) for ip, exp in blacklist.items() if float(exp or 0) > now}
+        if self.watcher is not None:
+            self.watcher.vpn_blacklist = blacklist
+        live = [x for x in servers if x.get("ip") not in blacklist]
+        skipped = len(servers) - len(live)
+        if skipped:
+            log("vpn memory: {0} server(s) skipped (failed recently)".format(skipped))
+        if preferred:
+            first = [x for x in live if x.get("ip") == preferred]
+            source = "preferred" if first else "preferred-not-listed"
+            if first:
+                log("vpn memory: trying the last good server {0} first".format(preferred))
+                live = first + [x for x in live if x.get("ip") != preferred]
+            else:
+                log("vpn memory: last good server {0} is {1}".format(preferred, source), "WARN")
+        return live
+
+    def _remember(self, server, ok):
+        if self.watcher is None:
+            return
+        ip = str(server.get("ip") or "")
+        if not ip:
+            return
+        if ok:
+            self.watcher.vpn_preferred_ip = ip
+            self.watcher.vpn_blacklist.pop(ip, None)
+            return
+        ttl = float(CONFIG.get("VPN_BLACKLIST_HOURS") or 3) * 3600
+        self.watcher.vpn_blacklist[ip] = time.time() + ttl
 
     # ---- connect ----
     def connect(self, server):
@@ -1910,8 +2149,8 @@ def flush_deferred_alerts(watcher=None):
     log("VPN window closed -> sending {0} queued alert(s) over the normal route".format(len(queue)))
     sent = failed = 0
     for it in queue:
-        ok = (telegram_send_photo(it["text"], it.get("photo"), silent=it.get("silent", False))
-              if it.get("photo") else telegram_send(it["text"], silent=it.get("silent", False)))
+        ok = (telegram_send_photo(it["text"], it.get("photo"))
+              if it.get("photo") else telegram_send(it["text"]))
         if ok:
             sent += 1
         else:
@@ -1991,7 +2230,7 @@ def main():
     watcher.load_state()
 
     # ---- site access (free VPN fallback only when blocked) ----
-    bypass = VpnBypass()
+    bypass = VpnBypass(watcher)
     try:
         bypass.prepare()
         if not bypass.ok:
