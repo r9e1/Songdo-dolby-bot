@@ -982,6 +982,7 @@ class VpnBypass(object):
         self.tmpdir = ""
         self.pidfile = ""
         self.logfile = ""
+        self.console = ""
         self.deadline = time.time() + float(CONFIG.get("VPN_DEADLINE_SEC") or 300)
         self.attempts = []
 
@@ -1104,6 +1105,9 @@ class VpnBypass(object):
             log("openvpn 설치 완료 ({0:.0f}초)".format(time.time() - t0))
         self.openvpn = found
         log("openvpn: {0}".format(self.openvpn))
+        rc, out = _run([self.openvpn, "--version"], timeout=10)
+        if out:
+            log("openvpn 버전: {0}".format(" ".join(out.splitlines()[0].split())))
 
         if not os.path.exists("/dev/net/tun"):
             log("/dev/net/tun 없음 → 생성 시도", "WARN")
@@ -1145,8 +1149,9 @@ class VpnBypass(object):
             f.write(server["cfg"])
         os.chmod(cfg_path, 0o600)
         self.pidfile = os.path.join(self.tmpdir, "openvpn.pid")
-        self.logfile = os.path.join(self.tmpdir, "openvpn.log")
-        console = os.path.join(self.tmpdir, "openvpn.console.log")
+        self.console = os.path.join(self.tmpdir, "openvpn.console.log")
+        self.logfile = self.console   # openvpn 출력은 표준출력으로 받는다
+        console = self.console
 
         cmd = ["sudo", "-n", self.openvpn,
                "--config", cfg_path,
@@ -1160,8 +1165,7 @@ class VpnBypass(object):
                "--connect-retry-max", "1",
                "--auth-nocache",
                "--writepid", self.pidfile,
-               "--log", self.logfile,
-               "--verb", "4"]
+               "--verb", "5"]
         for ip in ips:
             cmd += ["--route", ip, "255.255.255.255"]
 
@@ -1237,10 +1241,9 @@ class VpnBypass(object):
         tail = [ln for ln in str(txt or "").splitlines() if ln.strip()][-lines:]
         return (" / " + " | ".join(tail)) if tail else ""
 
-    def _dump_logs(self, lines=15):
+    def _dump_logs(self, lines=40):
         """연결 실패 원인을 로그에 남긴다 (설정·콘솔 로그만, 토큰은 출력하지 않는다)."""
-        for label, path in (("openvpn 로그", self.logfile),
-                            ("openvpn 콘솔", os.path.join(self.tmpdir or "", "openvpn.console.log"))):
+        for label, path in (("openvpn 출력", self.console),):
             txt = ""
             try:
                 with open(path, "r", encoding="utf-8", errors="replace") as f:
