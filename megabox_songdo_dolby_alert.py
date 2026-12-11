@@ -73,6 +73,7 @@ CONFIG = {
     "START_TIME_MIN": "1100",     # only showtimes starting at or after 11:00
     "START_TIME_MAX": "2359",     # up to 23:59
     "INCLUDE_AFTER_MIDNIGHT": True,   # True = also watch late shows after midnight (24:30)
+    "BOOKING_CLOSE_MINUTES": 20,      # ignore a showtime that starts inside this window (min)
 
     # ---------- target seats ----------
     # Seat names as shown on screen (e.g. H14 -> row H, number 14)
@@ -97,6 +98,8 @@ CONFIG = {
     "ALERT_ON_FIRST_SCAN": "priority",  # first sweep alert: all / priority / none
     "DATES_REFRESH_MINUTES": 10,  # how often to look for newly opened dates (min)
     "HTTP_TIMEOUT_SEC": 20,       # request timeout
+    "LATENCY_WARN_SEC": 4,        # a 200 that takes longer than this is a slow node
+    "LATENCY_LIMIT": 5,           # this many slow answers in a row -> blacklist the node
     "BACKOFF_BASE_SEC": 60,       # first backoff on 403/429/5xx (sec)
     "BACKOFF_MAX_SEC": 900,       # maximum backoff (sec)
 
@@ -144,6 +147,19 @@ API_SEATMAP = "/on/oh/ohz/PcntSeatChoi/selectSeatList.do"
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+# Rotated on a block/failure: the same header set on every request is an easy
+# thing for a WAF to remember.
+USER_AGENTS = (
+    USER_AGENT,
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36 Edg/129.0.0.0",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
+    "(KHTML, like Gecko) Version/17.6 Safari/605.1.15",
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:130.0) Gecko/20100101 Firefox/130.0",
 )
 
 WEEKDAY_KR = ["월", "화", "수", "목", "금", "토", "일"]
@@ -318,7 +334,7 @@ class MegaboxClient(object):
         self.s, self.impersonated = new_http_session()
         headers = {
             "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
-            "Referer": BASE_URL + "/booking",
+            "Referer": BASE_URL + "/on/oh/ohb/SimpleBooking/simpleBookingPage.do",
             "Origin": BASE_URL,
             "X-Requested-With": "XMLHttpRequest",
             "Accept": "application/json, text/javascript, */*; q=0.01",
@@ -333,6 +349,9 @@ class MegaboxClient(object):
         self.cooldown_until = 0.0
         self.fail_count = 0
         self.retry_after = 0.0
+        self.ua_index = 0
+        self.slow_calls = 0
+        self.vpn = None
 
     # ---- internals ----
     def _pace(self):
@@ -346,20 +365,66 @@ class MegaboxClient(object):
         self._last_call = time.time()
 
     def _warmup(self):
-        """Get session cookies (WMONID etc.). Once per run."""
+        """Get session cookies and a normal page flow before any API call.
+
+        The booking iframe is the page that issues these requests, so opening it
+        (and the booking page around it) once per run looks like a visitor who
+        arrived through the site instead of a bare API client.
+        """
         if self._warmed:
             return
+        for path in ("/on/oh/ohb/SimpleBooking/simpleBookingPage.do", "/booking"):
+            try:
+                self._pace()
+                self.s.get(BASE_URL + path, timeout=CONFIG["HTTP_TIMEOUT_SEC"])
+            except Exception as e:
+                log("session warm-up failed on {0} (continuing): {1}".format(path, e), "WARN")
+        self._warmed = True
+
+    def _note_latency(self, seconds):
+        """A 200 that keeps arriving slowly means a slow tunnel, not a busy site."""
         try:
-            self._pace()
-            self.s.get(BASE_URL + "/booking", timeout=CONFIG["HTTP_TIMEOUT_SEC"])
-            self._warmed = True
-        except Exception as e:
-            log("session warm-up failed (continuing): {0}".format(e), "WARN")
+            warn = float(CONFIG.get("LATENCY_WARN_SEC") or 0)
+            limit = max(1, int(CONFIG.get("LATENCY_LIMIT") or 5))
+        except (TypeError, ValueError):
+            return
+        if warn <= 0:
+            return
+        if seconds >= warn:
+            self.slow_calls += 1
+            log("slow answer {0:.1f}s (consecutive {1})".format(seconds, self.slow_calls), "WARN")
+        else:
+            self.slow_calls = 0
+            return
+        if self.slow_calls >= limit and self.vpn is not None:
+            why = "{0} answers slower than {1:.0f}s (last {2:.1f}s)".format(limit, warn, seconds)
+            self.slow_calls = 0
+            self.vpn.penalize_slow(why)
+
+    def rotate_user_agent(self):
+        """Walk the UA pool so a block does not meet the same header again."""
+        if self.impersonated:
+            return
+        self.ua_index = (self.ua_index + 1) % len(USER_AGENTS)
+        self.s.headers["User-Agent"] = USER_AGENTS[self.ua_index]
+        log("user-agent rotated ({0}/{1})".format(self.ua_index + 1, len(USER_AGENTS)), "DEBUG")
 
     def _post(self, path, payload):
+        try:
+            return self._post_once(path, payload)
+        except ApiError as e:
+            msg = str(e)
+            if "HTTP 403" in msg or "HTTP 429" in msg or "network error" in msg or "JSON decode" in msg:
+                self.rotate_user_agent()
+                self._pace()
+                return self._post_once(path, payload)
+            raise
+
+    def _post_once(self, path, payload):
         self._warmup()
         self._pace()
         url = BASE_URL + path
+        t0 = time.time()
         try:
             r = self.s.post(url, data=json.dumps(payload),
                             timeout=CONFIG["HTTP_TIMEOUT_SEC"])
@@ -374,6 +439,7 @@ class MegaboxClient(object):
             raise ApiError("HTTP {0} (blocked or rate limited)".format(r.status_code))
         if r.status_code != 200:
             raise ApiError("HTTP {0}".format(r.status_code))
+        self._note_latency(time.time() - t0)
 
         # The site sometimes answers with a UTF-8 BOM; plain r.json() fails on that.
         try:
@@ -412,6 +478,9 @@ class MegaboxClient(object):
             # The server told us how long to stay away; respect it.
             wait = max(wait, self.retry_after)
             self.retry_after = 0.0
+        self.ua_index = 0
+        self.slow_calls = 0
+        self.vpn = None
         self.cooldown_until = time.time() + wait
         log("{0} -> retry in {1:.0f}s (consecutive failures {2})".format(why, wait, self.fail_count), "WARN")
 
@@ -444,10 +513,15 @@ class MegaboxClient(object):
 
     def schedule(self, play_de, movie_no, first=False):
         data = self._post(API_SCHEDULE, self._schedule_payload(play_de, movie_no, first))
+        forms = data.get("movieFormList")
+        if not first and forms is None:
+            # The answer came back without the expected list: an api/parser change,
+            # not a hall without showtimes. Never let that read as "sold out".
+            raise ApiError("schedule payload changed (no movieFormList)")
         open_dates = [x.get("playDe") for x in (data.get("movieFormDeList") or [])
                       if x.get("formAt") == "Y" and x.get("playDe")]
         server_time = data.get("crtPlayTimeMap") or {}
-        return (data.get("movieFormList") or []), open_dates, server_time
+        return (forms or []), open_dates, server_time
 
     def dolby_schedule(self, play_de, first=False):
         """Schedule of the Dolby auditorium(s) alone: no movie filter needed."""
@@ -1077,6 +1151,19 @@ class Watcher(object):
         for r, n in targets:
             self.alerted_at["{0}|{1}{2}".format(schdl_no, r, n)] = now
 
+    @staticmethod
+    def starts_at(item):
+        """KST datetime of the showtime start (24:30 belongs to the next day)."""
+        minutes = hhmm_to_minutes(item.get("playStartTime"))
+        play_de = str(item.get("playDe") or "")
+        if minutes is None or len(play_de) != 8 or not play_de.isdigit():
+            return None
+        try:
+            base = datetime.strptime(play_de, "%Y%m%d")
+        except ValueError:
+            return None
+        return base + timedelta(minutes=minutes)
+
     def in_time_window(self, start_time):
         m = hhmm_to_minutes(start_time)
         if m is None:
@@ -1099,6 +1186,15 @@ class Watcher(object):
             return False
         if not self.in_time_window(item.get("playStartTime")):
             return False
+        # Started already, or so close that booking has closed: nothing to watch.
+        start_at = self.starts_at(item)
+        if start_at is not None:
+            try:
+                close = float(CONFIG.get("BOOKING_CLOSE_MINUTES") or 0)
+            except (TypeError, ValueError):
+                close = 0
+            if start_at <= datetime.now() + timedelta(minutes=close):
+                return False
         return True
 
     # ---------- dates ----------
@@ -1943,6 +2039,21 @@ class VpnBypass(object):
                 log("vpn memory: last good server {0} is {1}".format(preferred, source), "WARN")
         return live
 
+    def penalize_slow(self, reason):
+        """Blacklist the current node when it answers, but too slowly."""
+        ip = str((self.server or {}).get("ip") or "")
+        log("slow vpn node {0}: {1}".format(ip or "-", reason), "WARN")
+        if self.mode != "vpn" or not ip or self.watcher is None:
+            return False
+        ttl = float(CONFIG.get("VPN_BLACKLIST_HOURS") or 3) * 3600
+        self.watcher.vpn_blacklist[ip] = time.time() + ttl
+        if self.watcher.vpn_preferred_ip == ip:
+            self.watcher.vpn_preferred_ip = ""
+        self.watcher.save_state()
+        log("vpn memory: {0} skipped for the next {1:.0f}h".format(
+            ip, float(CONFIG.get("VPN_BLACKLIST_HOURS") or 3)))
+        return True
+
     def _remember(self, server, ok):
         if self.watcher is None:
             return
@@ -2231,6 +2342,7 @@ def main():
 
     # ---- site access (free VPN fallback only when blocked) ----
     bypass = VpnBypass(watcher)
+    client.vpn = bypass
     try:
         bypass.prepare()
         if not bypass.ok:
