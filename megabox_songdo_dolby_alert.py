@@ -1167,6 +1167,7 @@ class VpnBypass(object):
 
         log("OpenVPN 실행: {0}:{1} ({2}) · 메가박스 IP {3} 만 터널 경유".format(
             server["ip"], server["port"], server["proto"], ", ".join(ips)))
+        log("  명령: {0}".format(" ".join(cmd)), "DEBUG")
         try:
             with open(console, "w", encoding="utf-8") as c:
                 self.proc = subprocess.Popen(cmd, stdout=c, stderr=subprocess.STDOUT,
@@ -1176,6 +1177,7 @@ class VpnBypass(object):
 
         ok, why = self._wait_connected(float(CONFIG["VPN_CONNECT_WAIT_SEC"]))
         if not ok:
+            self._dump_logs()
             return False, why
 
         # 실제로 열린 tun 장치 이름 확인 (tun0 등)
@@ -1234,6 +1236,19 @@ class VpnBypass(object):
     def _log_tail(txt, lines=6):
         tail = [ln for ln in str(txt or "").splitlines() if ln.strip()][-lines:]
         return (" / " + " | ".join(tail)) if tail else ""
+
+    def _dump_logs(self, lines=15):
+        """연결 실패 원인을 로그에 남긴다 (설정·콘솔 로그만, 토큰은 출력하지 않는다)."""
+        for label, path in (("openvpn 로그", self.logfile),
+                            ("openvpn 콘솔", os.path.join(self.tmpdir or "", "openvpn.console.log"))):
+            txt = ""
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as f:
+                    txt = f.read()
+            except Exception:
+                txt = ""
+            tail = [ln for ln in txt.splitlines() if ln.strip()][-lines:]
+            log("  {0}: {1}".format(label, " | ".join(tail) if tail else "(비어 있음)"), "WARN")
 
     def _log_isolation(self):
         """VPN 이 메가박스만 지나가는지 로그로 남긴다 (텔레그램·기본 경로는 VPN 미경유)."""
