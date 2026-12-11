@@ -1165,7 +1165,7 @@ class VpnBypass(object):
                "--connect-retry-max", "1",
                "--auth-nocache",
                "--writepid", self.pidfile,
-               "--verb", "5"]
+               "--verb", "4"]
         for ip in ips:
             cmd += ["--route", ip, "255.255.255.255"]
 
@@ -1241,7 +1241,7 @@ class VpnBypass(object):
         tail = [ln for ln in str(txt or "").splitlines() if ln.strip()][-lines:]
         return (" / " + " | ".join(tail)) if tail else ""
 
-    def _dump_logs(self, lines=40):
+    def _dump_logs(self, lines=25):
         """연결 실패 원인을 로그에 남긴다 (설정·콘솔 로그만, 토큰은 출력하지 않는다)."""
         for label, path in (("openvpn 출력", self.console),):
             txt = ""
