@@ -619,6 +619,7 @@ class Watcher(object):
         self.meta = {}             # playSchdlNo -> showtime info (for the message)
         self.seat_fail = {}        # playSchdlNo -> consecutive failures
         self.vpn_fail_notified_at = 0.0   # last scan-failure notice sent (epoch)
+        self.pending_notice = set()       # new dates not announced yet (no showtime seen)
         self.stats = {"dates": 0, "showtimes": 0, "found": 0, "sent": 0, "failed": 0}
 
         rows = set(CONFIG["TARGET_ROWS"].upper())
@@ -663,6 +664,7 @@ class Watcher(object):
             self.last_seat_check = dict((str(k), float(v))
                                         for k, v in (st.get("last_seat_check") or {}).items())
             self.vpn_fail_notified_at = float(st.get("vpn_fail_notified_at") or 0)
+            self.pending_notice = set(str(d) for d in (st.get("pending_notice") or []))
             mv = str(st.get("movie_no") or "").strip()
             if mv and not str(CONFIG.get("MOVIE_NO") or "").strip():
                 CONFIG["MOVIE_NO"] = mv
@@ -677,6 +679,7 @@ class Watcher(object):
             self.alerted = {}
             self.alerted_at = {}
             self.last_seat_check = {}
+            self.pending_notice = set()
 
     def prune_state(self):
         """Forget showtimes whose date is over so state.json stays small."""
@@ -708,6 +711,7 @@ class Watcher(object):
             "alerted_at": self.alerted_at,
             "last_seat_check": self.last_seat_check,
             "vpn_fail_notified_at": self.vpn_fail_notified_at,
+            "pending_notice": sorted(self.pending_notice),
         }
         tmp = path + ".tmp"
         try:
@@ -799,7 +803,10 @@ class Watcher(object):
             if new and had_previous:
                 log("newly opened dates: {0}".format(", ".join(fmt_de(d) for d in new)))
                 if CONFIG.get("NOTIFY_NEW_DATE", True):
-                    self.notify_new_dates(new)
+                    # Tell only about a date our movie really plays on: the showtime
+                    # list of that date decides, so the notice waits for the sweep.
+                    self.pending_notice.update(new)
+            self.pending_notice &= set(self.open_dates)
             log("watching {0} date(s): {1}".format(
                 len(self.open_dates), ", ".join(fmt_de(d) for d in self.open_dates)))
 
@@ -1084,6 +1091,9 @@ class Watcher(object):
                 self.c.success()
                 did_work = True
                 continue
+            if play_de in self.pending_notice:
+                self.pending_notice.discard(play_de)
+                self.notify_new_dates([play_de])
             summary = ", ".join(
                 "{0}({1} seats)".format(fmt_hhmm(x.get("playStartTime")), x.get("restSeatCnt"))
                 for x in sorted(eligible, key=lambda y: hhmm_to_minutes(y.get("playStartTime")) or 0))
