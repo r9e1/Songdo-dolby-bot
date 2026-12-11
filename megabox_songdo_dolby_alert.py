@@ -1082,7 +1082,9 @@ class Watcher(object):
         dates = self.pick_dates()
         did_work = False
         for play_de in dates:
-            items, _, _ = self.c.schedule(play_de, self.movie_no, first=(play_de == datetime.now().strftime("%Y%m%d")))
+            # first=N with a date: the answer is the showtime list of that date
+            # (with first=Y the server only fills the date list, per the page payload)
+            items, _, _ = self.c.schedule(play_de, self.movie_no)
             self.stats["dates"] += 1
             eligible = [x for x in items if self.eligible(x)]
             self.stats["showtimes"] += len(eligible)
