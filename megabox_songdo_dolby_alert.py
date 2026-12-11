@@ -1788,8 +1788,6 @@ VPNGATE_MIRRORS = (
     "https://raw.githubusercontent.com/AbolDev/vpngate-mirror/main/vpngate.csv",
     # second 3-hourly copy from an independent fetch
     "https://raw.githubusercontent.com/ezedin63/vpngate-mirror/main/data/vpngate.csv",
-    # json copy of an older scrape, kept as the last fallback
-    "https://raw.githubusercontent.com/fdciabdul/Vpngate-Scraper-API/main/json/data.json",
 )
 
 # Alerts raised during the VPN window (sent after the VPN is down)
