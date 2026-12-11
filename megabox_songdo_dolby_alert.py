@@ -307,6 +307,10 @@ class ApiError(Exception):
     """A request failed: network error, block, rate limit or a broken payload."""
 
 
+class NotModified(Exception):
+    """304: the answer is unchanged, the previous one still holds."""
+
+
 class SeatMapUnavailable(ApiError):
     """The seat map came back empty/partial: retry later, never treat as 'no seat'."""
 
@@ -353,6 +357,7 @@ class MegaboxClient(object):
         self.ua_index = 0
         self.slow_calls = 0
         self.vpn = None
+        self.http_cache = {}      # request key -> {"etag": ..., "last_modified": ...}
 
     # ---- internals ----
     def _pace(self):
@@ -410,24 +415,38 @@ class MegaboxClient(object):
         self.s.headers["User-Agent"] = USER_AGENTS[self.ua_index]
         log("user-agent rotated ({0}/{1})".format(self.ua_index + 1, len(USER_AGENTS)), "DEBUG")
 
-    def _post(self, path, payload):
+    def _conditional_headers(self, cache_key):
+        item = (self.http_cache or {}).get(cache_key) or {}
+        headers = {}
+        if item.get("etag"):
+            headers["If-None-Match"] = item["etag"]
+        elif item.get("last_modified"):
+            headers["If-Modified-Since"] = item["last_modified"]
+        return headers
+
+    def _post(self, path, payload, cache_key=None):
         try:
-            return self._post_once(path, payload)
+            return self._post_once(path, payload, cache_key)
         except ApiError as e:
             msg = str(e)
+            if cache_key and ("HTTP 412" in msg or "HTTP 400" in msg):
+                # The site did not like the conditional request: forget it and ask plainly.
+                self.http_cache.pop(cache_key, None)
+                return self._post_once(path, payload, None)
             if "HTTP 403" in msg or "HTTP 429" in msg or "network error" in msg or "JSON decode" in msg:
                 self.rotate_user_agent()
                 self._pace()
                 return self._post_once(path, payload)
             raise
 
-    def _post_once(self, path, payload):
+    def _post_once(self, path, payload, cache_key=None):
         self._warmup()
         self._pace()
         url = BASE_URL + path
+        extra = self._conditional_headers(cache_key) if cache_key else {}
         t0 = time.time()
         try:
-            r = self.s.post(url, data=json.dumps(payload),
+            r = self.s.post(url, data=json.dumps(payload), headers=extra or None,
                             timeout=CONFIG["HTTP_TIMEOUT_SEC"])
         except Exception as e:
             # A half-dead keep-alive connection is common on these endpoints:
@@ -435,12 +454,22 @@ class MegaboxClient(object):
             self.reset_session()
             raise ApiError("network error: {0}".format(e))
 
+        if r.status_code == 304:
+            raise NotModified()
         if r.status_code in (403, 429) or r.status_code >= 500:
             self.retry_after = _retry_after_seconds(r.headers.get("Retry-After"))
             raise ApiError("HTTP {0} (blocked or rate limited)".format(r.status_code))
         if r.status_code != 200:
             raise ApiError("HTTP {0}".format(r.status_code))
         self._note_latency(time.time() - t0)
+        if cache_key:
+            etag = r.headers.get("ETag")
+            last_mod = r.headers.get("Last-Modified")
+            if etag or last_mod:
+                self.http_cache[cache_key] = {"etag": etag or "",
+                                              "last_modified": last_mod or ""}
+            else:
+                self.http_cache.pop(cache_key, None)
 
         # The site sometimes answers with a UTF-8 BOM; plain r.json() fails on that.
         try:
@@ -482,6 +511,7 @@ class MegaboxClient(object):
         self.ua_index = 0
         self.slow_calls = 0
         self.vpn = None
+        self.http_cache = {}      # request key -> {"etag": ..., "last_modified": ...}
         self.cooldown_until = time.time() + wait
         log("{0} -> retry in {1:.0f}s (consecutive failures {2})".format(why, wait, self.fail_count), "WARN")
 
@@ -537,7 +567,12 @@ class MegaboxClient(object):
         caller retries instead of forgetting the seats it already knew about.
         """
         payload = {"playSchdlNo": play_schdl_no, "brchNo": CONFIG["BRCH_NO"]}
-        data = self._post(API_SEATMAP, payload)
+        try:
+            data = self._post(API_SEATMAP, payload, cache_key="seat:" + str(play_schdl_no))
+        except NotModified:
+            # Same seat map as last time: nothing to parse, nothing to alert.
+            log("seat map not modified (304) for {0}".format(play_schdl_no), "DEBUG")
+            return None
         seats = data.get("seatListSD01") or []
         try:
             rest = int(rest_hint or 0)
@@ -873,6 +908,7 @@ class Watcher(object):
         self.last_notice_at = 0.0     # last telegram message of any kind (epoch)
         self.vpn_blacklist = {}       # failed vpn server ip -> epoch when it may be used again
         self.vpn_preferred_ip = ""    # vpn server that worked last time
+        self.http_cache = {}          # "seat:<no>" -> {"etag", "last_modified"}
         self.started_at = time.time()
         self.sweep_summary = []       # [(playDe, start, rest, total)] of the last sweep
 
@@ -915,6 +951,8 @@ class Watcher(object):
             self.vpn_blacklist = dict((str(k), float(v or 0))
                                       for k, v in (st.get("vpn_blacklist") or {}).items())
             self.vpn_preferred_ip = str(st.get("vpn_preferred_ip") or "")
+            self.http_cache = dict((str(k), dict(v or {}))
+                                   for k, v in (st.get("http_cache") or {}).items())
             self.pending_notice = set(str(d) for d in (st.get("pending_notice") or []))
             mv = str(st.get("movie_no") or "").strip()
             if mv and not str(CONFIG.get("MOVIE_NO") or "").strip():
@@ -1036,6 +1074,9 @@ class Watcher(object):
         for table in (self.prev_rest, self.alerted, self.last_seat_check, self.seat_fail):
             for key in [k for k in table if show_date_of(k) and show_date_of(k) < cutoff]:
                 table.pop(key, None)
+        for key in [k for k in self.http_cache
+                    if show_date_of(k.split(":", 1)[-1]) and show_date_of(k.split(":", 1)[-1]) < cutoff]:
+            self.http_cache.pop(key, None)
         horizon = time.time() - max(1, keep_days) * 86400
         for key in [k for k, ts in self.alerted_at.items() if float(ts or 0) < horizon]:
             self.alerted_at.pop(key, None)
@@ -1060,6 +1101,7 @@ class Watcher(object):
             "last_notice_at": self.last_notice_at,
             "vpn_blacklist": self.vpn_blacklist,
             "vpn_preferred_ip": self.vpn_preferred_ip,
+            "http_cache": self.http_cache,
             "pending_notice": sorted(self.pending_notice),
         }
         tmp = path + ".tmp"
@@ -2370,6 +2412,7 @@ def main():
     # ---- site access (free VPN fallback only when blocked) ----
     bypass = VpnBypass(watcher)
     client.vpn = bypass
+    client.http_cache = watcher.http_cache
     try:
         bypass.prepare()
         if not bypass.ok:
