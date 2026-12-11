@@ -29,6 +29,7 @@ import argparse
 import base64
 import csv
 import html
+import io
 import json
 import os
 import random
@@ -81,6 +82,9 @@ CONFIG = {
     "PRIORITY_ROWS": "HIJ",       # ★ highest priority (dead centre) rows
     "PRIORITY_SEAT_MIN": 11,      # ★ first priority seat number
     "PRIORITY_SEAT_MAX": 14,      # ★ last priority seat number
+    "S_CLASS_ROWS": "HIJ",        # 🏅 S class (the very centre of the house)
+    "S_CLASS_SEAT_MIN": 12,
+    "S_CLASS_SEAT_MAX": 14,
     "EXCLUDE_SEAT_CLASS": ["DISABLED_CLS"],   # excluded classes (accessible seats etc.)
 
     # ---------- polling / server protection ----------
@@ -89,7 +93,7 @@ CONFIG = {
     "DATES_PER_CYCLE": 2,         # dates per sweep (0 = all open dates; more requests)
     "MIN_API_GAP_SEC": 2.5,       # minimum gap between API calls (sec)
     "API_GAP_JITTER": 0.6,        # random extra wait on top of the gap (0.6 = up to +60%)
-    "DEEP_SCAN_MINUTES": 9,       # re-read the seat map this often even without change (min)
+    "DEEP_SCAN_MINUTES": 25,      # full seat-map scan of every showtime (min), unchanged or not
     "ALERT_ON_FIRST_SCAN": "priority",  # first sweep alert: all / priority / none
     "DATES_REFRESH_MINUTES": 10,  # how often to look for newly opened dates (min)
     "HTTP_TIMEOUT_SEC": 20,       # request timeout
@@ -99,6 +103,8 @@ CONFIG = {
     # ---------- alerts ----------
     "REALERT_MINUTES": 45,        # the same seat is not alerted again inside this window (min)
     "NOTIFY_NEW_DATE": True,      # send one short notice when a new play date opens
+    "HEARTBEAT_HOURS": 12,        # quiet proof-of-life message when nothing was sent for this long
+    "SEAT_MAP_IMAGE": True,       # draw the seat map and send it with the alert (sendPhoto)
     "FAIL_ALERT_AFTER": 2,        # consecutive failed sweeps before the telegram self-alert
     "FAIL_ALERT_COOLDOWN_HOURS": 6,   # do not repeat that self-alert inside this window
 
@@ -110,7 +116,10 @@ CONFIG = {
     # ---------- transport ----------
     # A Chrome TLS fingerprint on top of plain requests. curl_cffi is used when it
     # imports; otherwise the script falls back to requests without any change.
-    "TLS_IMPERSONATE": "chrome124",   # "" = plain requests
+    # Off by default: over the free VPN tunnel curl_cffi's own resolver timed out
+    # (curl error 28) where plain requests answers in about a second. Set it to
+    # "chrome124" only when a direct connection works and the TLS handshake is blocked.
+    "TLS_IMPERSONATE": "",
 
     # ---------- VPN fallback (when the site blocks overseas/cloud IPs) ----------
     # No VPN while a direct connection works; a free VPN Gate tunnel only when blocked.
@@ -594,7 +603,147 @@ def telegram_send(text, silent=False):
     return False
 
 
-def deliver_alert(text, schdl_no="", before=None):
+SEAT_BG = (17, 20, 24)
+SEAT_SOLD = (43, 47, 54)
+SEAT_OPEN = (63, 85, 102)
+SEAT_TARGET = (53, 240, 107)
+SEAT_SCLASS = (255, 195, 0)
+SEAT_SCREEN = (30, 39, 51)
+TEXT_DIM = (140, 150, 160)
+TEXT_BRIGHT = (235, 240, 245)
+
+
+def _seat_font(size):
+    try:
+        from PIL import ImageFont
+        return ImageFont.load_default(size=size)
+    except Exception:
+        from PIL import ImageFont
+        return ImageFont.load_default()
+
+
+def render_seat_map(seats, meta, s_rows, s_lo, s_hi, t_rows, t_lo, t_hi):
+    """Dark seat map PNG (bytes) of one showtime, or None when Pillow is missing.
+
+    Colours: sold = dark grey, open = dim steel, target zone = bright green,
+    S class = gold. Labels stay ASCII so the picture renders on any runner font.
+    """
+    try:
+        from PIL import Image, ImageDraw
+    except Exception as e:  # Pillow missing: the alert goes out as text
+        log("seat map image skipped ({0})".format(e), "WARN")
+        return None
+
+    cells = {}
+    rows = []
+    max_no = 0
+    for x in seats or []:
+        row = str(x.get("rowNm") or "").strip().upper()
+        try:
+            no = int(x.get("seatNo"))
+        except (TypeError, ValueError):
+            continue
+        if not row or no <= 0:
+            continue
+        if row not in rows:
+            rows.append(row)
+        max_no = max(max_no, no)
+        cells[(row, no)] = x
+    if not rows or not max_no:
+        return None
+    rows.sort()
+
+    cell, gap, pad = 9, 3, 14
+    scale = 2
+    pitch = (cell + gap) * scale
+    left = pad + 22                      # room for the row letter
+    width = left + max_no * pitch + pad
+    screen_h = 40
+    top = pad + screen_h + 22            # screen bar + seat numbers
+    height = top + len(rows) * pitch + 56
+
+    img = Image.new("RGB", (width, height), SEAT_BG)
+    d = ImageDraw.Draw(img)
+    small = _seat_font(11)
+
+    # screen
+    d.rounded_rectangle([left, pad, width - pad, pad + screen_h - 8], radius=6, fill=SEAT_SCREEN)
+    d.text(((left + width - pad) / 2, pad + screen_h / 2 - 12), "SCREEN",
+           font=_seat_font(13), fill=TEXT_DIM, anchor="mm")
+
+    # seat numbers along the top, every 5th
+    for no in range(1, max_no + 1):
+        if no % 5 and no != max_no:
+            continue
+        d.text((left + (no - 1) * pitch + cell * scale / 2, top - 14), str(no),
+               font=small, fill=TEXT_DIM, anchor="mm")
+
+    for ri, row in enumerate(rows):
+        y = top + ri * pitch
+        d.text((left - 8, y + cell * scale / 2), row, font=small, fill=TEXT_DIM, anchor="rm")
+        in_s_row = row in s_rows
+        in_t_row = row in t_rows
+        for no in range(1, max_no + 1):
+            x = left + (no - 1) * pitch
+            box = [x, y, x + cell * scale, y + cell * scale]
+            seat = cells.get((row, no))
+            if seat is None:
+                d.rounded_rectangle(box, radius=2, fill=SEAT_BG)
+                continue
+            available = seat.get("seatStatCd") == "GERN_SELL"
+            if not available:
+                fill = SEAT_SOLD
+            elif in_s_row and s_lo <= no <= s_hi:
+                fill = SEAT_SCLASS
+            elif in_t_row and t_lo <= no <= t_hi:
+                fill = SEAT_TARGET
+            else:
+                fill = SEAT_OPEN
+            d.rounded_rectangle(box, radius=2, fill=fill)
+
+    # legend
+    ly = height - 34
+    items = (("S", SEAT_SCLASS), ("Target", SEAT_TARGET), ("Open", SEAT_OPEN), ("Sold", SEAT_SOLD))
+    lx = left
+    for label, color in items:
+        d.rounded_rectangle([lx, ly, lx + 12, ly + 12], radius=2, fill=color)
+        d.text((lx + 17, ly + 6), label, font=small, fill=TEXT_DIM, anchor="lm")
+        lx += 22 + len(label) * 7
+    # ASCII only: the runner may carry no Korean font for the picture
+    play_de = str(meta.get("playDe") or "")
+    date_txt = "{0}/{1}".format(play_de[4:6], play_de[6:8]) if len(play_de) == 8 else play_de
+    d.text((width - pad, ly + 6), "{0}  {1}".format(
+        fmt_hhmm(meta.get("playStartTime")), date_txt),
+        font=small, fill=TEXT_BRIGHT, anchor="rm")
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    return buf.getvalue()
+
+
+def telegram_send_photo(caption, photo, silent=False):
+    """sendPhoto with the summary as caption; falls back to text on any error."""
+    token = CONFIG.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = str(CONFIG.get("TELEGRAM_CHAT_ID", "")).strip()
+    if not token or not chat_id or not photo:
+        return False
+    url = "https://api.telegram.org/bot{0}/sendPhoto".format(token)
+    text = caption if len(caption) <= 1024 else caption[:1000].rstrip() + "\n…"
+    try:
+        r = requests.post(url, timeout=25,
+                          data={"chat_id": chat_id, "caption": text,
+                                "disable_notification": silent},
+                          files={"photo": ("seatmap.png", photo, "image/png")})
+        if r.json().get("ok"):
+            return True
+        log("telegram sendPhoto failed: {0} (sending text only)".format(
+            r.json().get("description")), "WARN")
+    except Exception as e:
+        log("telegram sendPhoto exception: {0} (sending text only)".format(e), "WARN")
+    return telegram_send(caption, silent=silent)
+
+
+def deliver_alert(text, schdl_no="", before=None, photo=None, silent=False):
     """Send now, or hold while the VPN tunnel is up and send after it ends.
 
     Returns "sent", "queued" or "failed".
@@ -604,9 +753,13 @@ def deliver_alert(text, schdl_no="", before=None):
             "text": text,
             "schdl_no": str(schdl_no or ""),
             "before": set(before or ()),
+            "photo": photo,
+            "silent": silent,
         })
         return "queued"
-    return "sent" if telegram_send(text) else "failed"
+    if photo:
+        return "sent" if telegram_send_photo(text, photo, silent=silent) else "failed"
+    return "sent" if telegram_send(text, silent=silent) else "failed"
 
 
 # ======================================================================
@@ -639,6 +792,12 @@ class Watcher(object):
         self.prio_rows = set(CONFIG["PRIORITY_ROWS"].upper())
         self.prio_seat_lo = int(CONFIG["PRIORITY_SEAT_MIN"])
         self.prio_seat_hi = int(CONFIG["PRIORITY_SEAT_MAX"])
+        self.s_rows = set(str(CONFIG.get("S_CLASS_ROWS") or "").upper())
+        self.s_seat_lo = int(CONFIG.get("S_CLASS_SEAT_MIN") or 0)
+        self.s_seat_hi = int(CONFIG.get("S_CLASS_SEAT_MAX") or 0)
+        self.last_notice_at = 0.0     # last telegram message of any kind (epoch)
+        self.started_at = time.time()
+        self.sweep_summary = []       # [(playDe, start, rest, total)] of the last sweep
 
     # ---------- state file (carried between runs) ----------
     def state_path(self):
@@ -675,6 +834,7 @@ class Watcher(object):
                                         for k, v in (st.get("last_seat_check") or {}).items())
             self.vpn_fail_notified_at = float(st.get("vpn_fail_notified_at") or 0)
             self.fail_streak = int(st.get("fail_streak") or 0)
+            self.last_notice_at = float(st.get("last_notice_at") or 0)
             self.pending_notice = set(str(d) for d in (st.get("pending_notice") or []))
             mv = str(st.get("movie_no") or "").strip()
             if mv and not str(CONFIG.get("MOVIE_NO") or "").strip():
@@ -724,6 +884,7 @@ class Watcher(object):
             self.fail_streak, reason)
         if deliver_alert(text) == "failed":
             return False
+        self.mark_notice()
         self.vpn_fail_notified_at = now
         self.save_state()
         return True
@@ -740,9 +901,50 @@ class Watcher(object):
                 "연속 {0}회 실패 뒤에 다시 점검에 성공했습니다.\n"
                 "계속 감시합니다.").format(had)
         ok = deliver_alert(text) != "failed"
+        if ok:
+            self.mark_notice()
         log("scan recovered after {0} failure(s)".format(had))
         self.save_state()
         return ok
+
+    def maybe_heartbeat(self):
+        """One quiet message when 12 hours passed without any alert at all.
+
+        A bot that says nothing for days looks broken, so it proves it is alive
+        once per window - silently, and only when it really sent nothing.
+        """
+        try:
+            hours = float(CONFIG.get("HEARTBEAT_HOURS") or 0)
+        except (TypeError, ValueError):
+            hours = 0
+        if hours <= 0:
+            return False
+        last = float(self.last_notice_at or 0) or float(self.started_at or 0)
+        if not last or (time.time() - last) < hours * 3600:
+            return False
+
+        lines = ["💤 송도 돌비 알리미 정상 감시 중",
+                 "",
+                 "마지막 점검: " + datetime.now().strftime("%m/%d %H:%M"),
+                 "최근 {0:.0f}시간 동안 새 알림이 없어 생존 신고합니다.".format(hours),
+                 ""]
+        if self.sweep_summary:
+            lines.append("📅 지금 보고 있는 회차")
+            rows = sorted(self.sweep_summary,
+                          key=lambda t: (str(t[0]), hhmm_to_minutes(t[1]) or 0))
+            for play_de, start, rest, total in rows[:8]:
+                lines.append("{0} {1} · {2}/{3}석".format(
+                    fmt_de(play_de), fmt_hhmm(start), rest, total))
+            if len(rows) > 8:
+                lines.append("… 외 {0}회차".format(len(rows) - 8))
+        text = "\n".join(lines)
+        result = deliver_alert(text, silent=True)
+        if result == "failed":
+            return False
+        self.mark_notice()
+        log("heartbeat sent (no alert for {0}h)".format(hours))
+        self.save_state()
+        return True
 
     def prune_state(self):
         """Forget showtimes whose date is over so state.json stays small."""
@@ -775,13 +977,16 @@ class Watcher(object):
             "last_seat_check": self.last_seat_check,
             "vpn_fail_notified_at": self.vpn_fail_notified_at,
             "fail_streak": self.fail_streak,
+            "last_notice_at": self.last_notice_at,
             "pending_notice": sorted(self.pending_notice),
         }
         tmp = path + ".tmp"
         try:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(payload, f, ensure_ascii=False, indent=1, sort_keys=True)
-            os.replace(tmp, path)
+                f.flush()
+                os.fsync(f.fileno())   # a killed run must not leave a half file
+            os.replace(tmp, path)      # replace is atomic on the same filesystem
         except Exception as e:
             log("state.json save failed: {0}".format(e), "WARN")
 
@@ -791,6 +996,12 @@ class Watcher(object):
 
     def is_priority(self, row, no):
         return row in self.prio_rows and self.prio_seat_lo <= no <= self.prio_seat_hi
+
+    def is_s_class(self, row, no):
+        return row in self.s_rows and self.s_seat_lo <= no <= self.s_seat_hi
+
+    def mark_notice(self):
+        self.last_notice_at = time.time()
 
     def recently_alerted(self, schdl_no, seat, minutes=None):
         """True when this seat was already alerted inside the cooldown window.
@@ -883,6 +1094,8 @@ class Watcher(object):
                 "좌석이 열리는 대로 목표 자리가 나오면 바로 알려드릴게요.").format(
             days, CONFIG["MOVIE_KEYWORD"])
         result = deliver_alert(text)
+        if result != "failed":
+            self.mark_notice()
         log("new-date notice: {0} ({1})".format(days, result))
 
     def pick_dates(self):
@@ -933,23 +1146,32 @@ class Watcher(object):
 
     # ---------- alerts ----------
     def build_message(self, meta, targets, new_seats):
-        prio, normal = [], []
+        s_class, prio, normal = [], [], []
         for r, n in targets:
-            (prio if self.is_priority(r, n) else normal).append("{0}{1}".format(r, n))
+            name = "{0}{1}".format(r, n)
+            if self.is_s_class(r, n):
+                s_class.append(name)
+            elif self.is_priority(r, n):
+                prio.append(name)
+            else:
+                normal.append(name)
 
         # Adjacent pairs, centre pairs first, otherwise at most 3
-        pairs_prio, pairs_etc = [], []
+        pairs_s, pairs_prio, pairs_etc = [], [], []
         for i in range(len(targets) - 1):
             r1, n1 = targets[i]
             r2, n2 = targets[i + 1]
             if r1 == r2 and n2 == n1 + 1:
                 label = "{0}{1}+{0}{2}".format(r1, n1, n2)
-                if self.is_priority(r1, n1) and self.is_priority(r2, n2):
+                if self.is_s_class(r1, n1) and self.is_s_class(r2, n2):
+                    pairs_s.append(label)
+                elif self.is_priority(r1, n1) and self.is_priority(r2, n2):
                     pairs_prio.append(label)
                 else:
                     pairs_etc.append(label)
-        pairs = pairs_prio if pairs_prio else pairs_etc[:3]
+        pairs = pairs_s or pairs_prio or pairs_etc[:3]
         pair_label = "2연석" if pairs else ""
+        best_pair = pairs_s[0] if pairs_s else (pairs_prio[0] if pairs_prio else "")
 
         start = fmt_hhmm(meta.get("playStartTime"))
         end = fmt_hhmm(meta.get("playEndTime"))
@@ -963,8 +1185,8 @@ class Watcher(object):
         scarce = total > 0 and (float(rest) / total) <= 0.30
 
         lines = []
-        if pairs_prio:
-            lines.append("🚨 송도 돌비 정중앙 2연석!")
+        if pairs_s:
+            lines.append("🏅 송도 돌비 S급 2연석!")
         elif scarce:
             lines.append("🚨 송도 돌비 취소표 발견!")
         else:
@@ -976,6 +1198,8 @@ class Watcher(object):
             meta.get("restSeatCnt"), meta.get("totSeatCnt")))
         lines.append("")
         lines.append("⭐ F~K열 10~16번")
+        if s_class:
+            lines.append("   🏅 S급 명당: " + ", ".join(s_class))
         if prio:
             lines.append("   ★ 정중앙: " + ", ".join(prio))
         if normal:
@@ -985,22 +1209,30 @@ class Watcher(object):
         if new_seats:
             lines.append("")
             lines.append("🆕 새로 뜬 좌석: " + ", ".join(new_seats))
-        if pairs_prio:
+        if pairs_s:
             lines.append("")
-            lines.append("✅ 정중앙 2연석까지 있습니다. 두 자리로 바로 잡으세요!")
-        elif prio:
+            lines.append("✅ {0} S급 2연석입니다. 두 자리로 바로 잡으세요!".format(best_pair))
+        elif pairs_prio:
+            lines.append("")
+            lines.append("✅ {0} 정중앙 2연석입니다. 두 자리로 바로 잡으세요!".format(best_pair))
+        elif s_class or prio:
             lines.append("")
             lines.append("✅ H~J열 11~14번(정중앙)이 포함돼 있어요. 지금 바로 잡으세요!")
         return "\n".join(lines)
 
-    def alert(self, meta, targets, new_seats, before=None):
+    def alert(self, meta, targets, new_seats, before=None, seats=None):
         text = self.build_message(meta, targets, new_seats)
-        result = deliver_alert(text,
-                               schdl_no=str(meta.get("playSchdlNo") or ""),
-                               before=before)
+        photo = None
+        if CONFIG.get("SEAT_MAP_IMAGE", True) and seats:
+            photo = render_seat_map(
+                seats, meta, self.s_rows, self.s_seat_lo, self.s_seat_hi,
+                self.target_rows, self.target_seat_lo, self.target_seat_hi)
+        result = deliver_alert(text, schdl_no=str(meta.get("playSchdlNo") or ""),
+                               before=before, photo=photo)
         seat_text = ", ".join("{0}{1}".format(r, n) for r, n in targets)
         if result != "failed":
             self.stats["sent"] += 1
+            self.mark_notice()
             self.mark_alerted_at(str(meta.get("playSchdlNo") or ""), targets)
             self.save_state()   # record at once so the same seat is not alerted twice
             if result == "queued":
@@ -1117,7 +1349,7 @@ class Watcher(object):
             elif first_look and mode == "priority" and not has_prio:
                 log("  (first sweep - no centre seat, alert skipped)", "DEBUG")
             else:
-                if not self.alert(meta, targets, new_seats, before):
+                if not self.alert(meta, targets, new_seats, before, seats=seats):
                     # A failed send must not stay marked as alerted -> retry next run
                     self.alerted[schdl_no] = before
 
@@ -1131,6 +1363,7 @@ class Watcher(object):
             log("no open dates. Will check again shortly.", "WARN")
             return True
 
+        self.sweep_summary = []
         dates = self.pick_dates()
         # New dates first, then the newest date: that tail is where an opening appears
         # first, so a sweep cut short still covered the useful end.
@@ -1160,10 +1393,15 @@ class Watcher(object):
                 "{0}({1} seats)".format(fmt_hhmm(x.get("playStartTime")), x.get("restSeatCnt"))
                 for x in sorted(eligible, key=lambda y: hhmm_to_minutes(y.get("playStartTime")) or 0))
             log("{0}: {1}".format(fmt_de(play_de), summary))
+            for x in eligible:
+                self.sweep_summary.append((x.get("playDe"), x.get("playStartTime"),
+                                           x.get("restSeatCnt"), x.get("totSeatCnt")))
             for item in eligible:
                 self.handle_showtime(item, is_first_sweep)
             self.c.success()
             did_work = True
+        if did_work:
+            self.maybe_heartbeat()
         return did_work
 
 
@@ -1672,7 +1910,9 @@ def flush_deferred_alerts(watcher=None):
     log("VPN window closed -> sending {0} queued alert(s) over the normal route".format(len(queue)))
     sent = failed = 0
     for it in queue:
-        if telegram_send(it["text"]):
+        ok = (telegram_send_photo(it["text"], it.get("photo"), silent=it.get("silent", False))
+              if it.get("photo") else telegram_send(it["text"], silent=it.get("silent", False)))
+        if ok:
             sent += 1
         else:
             failed += 1
