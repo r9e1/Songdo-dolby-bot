@@ -133,12 +133,15 @@ CONFIG = {
     "VPN_FORCE": False,                # True = use the VPN even if direct access works
     "VPN_HOSTS": "www.megabox.co.kr",  # hosts sent through the tunnel (their IPs only)
     "VPN_PREFLIGHT_TIMEOUT_SEC": 5,    # direct-connection probe timeout (sec)
-    "VPN_CONNECT_WAIT_SEC": 15,        # connect wait per VPN server (sec)
-    "VPN_MAX_SERVERS": 15,             # number of servers tried in order
+    "VPN_CONNECT_WAIT_SEC": 12,        # connect wait per VPN server (sec)
+    "VPN_CONNECT_FAST_WAIT_SEC": 7,    # shorter wait while the pool still has many left (sec)
+    "VPN_MAX_SERVERS": 60,             # servers tried in order, fastest first (cap of the KR pool)
     "VPN_PROBE_TIMEOUT_SEC": 0.9,      # TCP connect probe per candidate before openvpn
+    "VPN_PROBE_WORKERS": 24,           # parallel TCP probes (a wide pool must not cost time)
     "VPN_BLACKLIST_HOURS": 3,          # skip a failed server IP for this long
+    "VPN_LIST_TIMEOUT_SEC": 20,        # per list source timeout (sec)
     "VPN_MIRRORS": "",                 # extra VPN list urls (comma separated)
-    "VPN_DEADLINE_SEC": 300,           # VPN setup budget (sec), inside the 8 min job limit
+    "VPN_DEADLINE_SEC": 330,           # VPN setup budget (sec), inside the 8 min job limit
 }
 
 ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
@@ -1755,11 +1758,37 @@ class Watcher(object):
 #      Telegram (bot token) is used only after the VPN is fully down, normal route.
 #      Alerts raised during the VPN window are queued and sent after it ends.
 
-VPNOGATE_API = "https://www.vpngate.net/api/iphone/"
-
-# Read only when the official api fails or answers empty
+# ---- VPN Gate list sources (public, no account, no key, no payment) ----
+# The official api answers with only the top ~100 relays, so the Korean part of
+# it is short (about twenty to thirty-five entries) and changes from call to
+# call. Every mirror below republishes the same VPN Gate directory (University
+# of Tsukuba) on its own schedule, so a Korean relay that one source has
+# already dropped is often still listed by another. All sources are read on
+# every blocked sweep and merged into one pool: in practice that is 100+ unique
+# Korean relays instead of about 25, which is what keeps "every server failed"
+# from happening.
+#
+# A wide pool is safe because nothing is trusted from a list: every candidate
+# is TCP-probed, opened with the same isolation flags, and then verified against
+# the site host before it is used, so a stale entry costs about a second.
+#
+# Excluded on purpose: lists that mix in non-Korean exits, paid or account-only
+# VPNs, and anything that would need a login, an api key or a payment.
+VPNGATE_API = "https://www.vpngate.net/api/iphone/"
 VPNGATE_MIRRORS = (
+    # hourly snapshot of the api response (Cloudflare Worker + Actions)
+    "https://raw.githubusercontent.com/GeorgeXie2333/vpngate-list-mirror/main/data/vpngate.csv",
+    # hourly build of the same api (aimili)
     "https://openmili.github.io/aimili-vpngate/vpngate.csv",
+    # hourly csv mirror of the VPN Gate relay list
+    "https://raw.githubusercontent.com/hadi3146/vpngate-mirrors/main/servers.csv",
+    # hourly snapshot served as the raw api bytes
+    "https://rainsstory.github.io/vpngate-mirror/api/iphone/",
+    # every 3 hours, whole directory including every OpenVPN config
+    "https://raw.githubusercontent.com/AbolDev/vpngate-mirror/main/vpngate.csv",
+    # second 3-hourly copy from an independent fetch
+    "https://raw.githubusercontent.com/ezedin63/vpngate-mirror/main/data/vpngate.csv",
+    # json copy of an older scrape, kept as the last fallback
     "https://raw.githubusercontent.com/fdciabdul/Vpngate-Scraper-API/main/json/data.json",
 )
 
@@ -1908,16 +1937,22 @@ def tcp_probe(ip, port, timeout=0.9):
             pass
 
 
-def probe_candidates(servers, timeout=0.9, workers=10):
-    """TCP-ready servers first (fastest first); udp candidates keep their score order.
+def probe_candidates(servers, timeout=0.9, workers=24):
+    """TCP-answering servers first (fastest first), then udp, then the silent rest.
 
     Only tcp entries can be probed - a tcp connect to a udp-only port always
-    fails - so udp entries stay in the list behind the probed ones.
+    fails - so udp entries keep their score order behind the probed ones.
+
+    The tcp entries that did not answer are kept at the very back instead of
+    being dropped: from a cloud runner a filtered port and a dead relay look the
+    same, and when every fast candidate turns out to be unusable the pool still
+    has to be deep enough to keep going.
     """
     from concurrent.futures import ThreadPoolExecutor
     tcp = [x for x in servers if str(x.get("proto") or "").lower() == "tcp"]
     udp = [x for x in servers if str(x.get("proto") or "").lower() != "tcp"]
     alive = []
+    silent = []
     if tcp:
         with ThreadPoolExecutor(max_workers=max(1, int(workers))) as pool:
             jobs = [(x, pool.submit(tcp_probe, x["ip"], x["port"], timeout)) for x in tcp]
@@ -1928,13 +1963,13 @@ def probe_candidates(servers, timeout=0.9, workers=10):
                     ms = None
                 if ms is not None:
                     alive.append((ms, server))
+                else:
+                    silent.append(server)
     alive.sort(key=lambda t: t[0])
-    dead = len(tcp) - len(alive)
-    if dead:
-        log("vpn probe: {0} of {1} tcp server(s) did not answer in {2}s".format(
-            dead, len(tcp), timeout), "INFO")
-    ordered = [x for _, x in alive] + udp
-    for ms, server in alive[:5]:
+    log("vpn probe: {0} of {1} tcp server(s) answered in {2}s ({3} silent, kept last)".format(
+        len(alive), len(tcp), timeout, len(silent)), "INFO")
+    ordered = [x for _, x in alive] + udp + silent
+    for ms, server in alive[:8]:
         log("vpn probe ok {0}:{1} in {2}s".format(server["ip"], server["port"], ms), "DEBUG")
     return ordered
 
@@ -2016,9 +2051,10 @@ class VpnBypass(object):
         self.pidfile = ""
         self.logfile = ""
         self.console = ""
-        self.deadline = time.time() + float(CONFIG.get("VPN_DEADLINE_SEC") or 300)
+        self.deadline = time.time() + float(CONFIG.get("VPN_DEADLINE_SEC") or 330)
         self.on_ip_change = None
         self.attempts = []
+        self.tried = set()     # server ips already attempted in this run
 
     # ---- used from outside ----
     def summary_text(self):
@@ -2067,27 +2103,57 @@ class VpnBypass(object):
         if not self.ensure_tools():
             return False
 
+        ok = self._try_servers(hosts)
+        if not ok and time.time() < self.deadline - 70:
+            # A deep pool can still run dry (a whole snapshot can go stale at
+            # once). One more read of the sources costs a few seconds and picks
+            # up whatever relay appeared or moved since the first read.
+            log("vpn pool exhausted -> reading the sources once more", "WARN")
+            ok = self._try_servers(hosts)
+        if not ok:
+            self.mode = "failed"
+            self.detail = "all {0} VPN server(s) failed".format(len(self.attempts))
+            log(self.detail, "ERROR")
+            return False
+        return True
+
+    def _try_servers(self, hosts):
+        """Walk the merged KR pool fastest-first. True as soon as the site answers."""
         servers = self.fetch_servers()
         if not servers:
             self.mode = "failed"
-            self.detail = "could not fetch the VPN Gate server list"
+            self.detail = "could not fetch any VPN Gate list"
             log(self.detail, "ERROR")
             return False
 
         for idx, s in enumerate(servers, 1):
+            ip = str(s.get("ip") or "")
+            if ip in self.tried:
+                continue
             if time.time() > self.deadline:
-                log("VPN setup budget ({0}s) reached -> stopping the remaining servers".format(
-                    CONFIG["VPN_DEADLINE_SEC"]), "WARN")
+                log("VPN setup budget ({0}s) reached after {1} attempt(s) -> stopping".format(
+                    CONFIG["VPN_DEADLINE_SEC"], len(self.attempts)), "WARN")
                 break
-            log("VPN server {0}/{1}: {2} ({3}:{4} {5}, score {6}, {7}Mbps, sessions {8})".format(
-                idx, len(servers), s["name"], s["ip"], s["port"], s["proto"],
-                s["score"], s["speed"] // 1000000, s["sessions"]))
+            self.tried.add(ip)
+            left = len(servers) - idx + 1
+            wait = float(CONFIG["VPN_CONNECT_WAIT_SEC"])
+            if left > 20:
+                # While the pool is still deep a hanging relay is not worth the
+                # full wait: drop it and move on.
+                wait = min(wait, float(CONFIG.get("VPN_CONNECT_FAST_WAIT_SEC") or wait))
+            log("VPN server {0}/{1}: {2} ({3}:{4} {5}, score {6}, {7}Mbps, sessions {8}, "
+                "{9:.0f}s of budget left)".format(
+                    idx, len(servers), s["name"], ip, s["port"], s["proto"],
+                    s["score"], s["speed"] // 1000000, s["sessions"],
+                    max(0.0, self.deadline - time.time())))
             t0 = time.time()
-            ok, why = self.connect(s)
-            self.attempts.append({"name": s["name"], "ip": s["ip"], "ok": ok,
+            ok, why = self.connect(s, wait)
+            self.attempts.append({"name": s["name"], "ip": ip, "ok": ok,
                                   "why": why, "seconds": round(time.time() - t0, 1)})
-            self._remember(s, ok)
             if not ok:
+                # A failed DNS lookup is our own resolver, not a dead relay.
+                if "dns lookup failed" not in str(why).lower():
+                    self._remember(s, False)
                 log("  connect failed: {0} ({1:.1f}s)".format(why, time.time() - t0), "WARN")
                 self.teardown()
                 continue
@@ -2097,7 +2163,7 @@ class VpnBypass(object):
                 self._remember(s, True)
                 self._new_ip()
                 self.mode, self.ok = "vpn", True
-                self.detail = "via {0} ({1})".format(s["name"], s["ip"])
+                self.detail = "via {0} ({1})".format(s["name"], ip)
                 log("site reachable - VPN route confirmed ({0})".format(self.detail))
                 TELEGRAM_DEFERRED["active"] = True
                 # Pin the tunnelled IP so later requests cannot leak to another one
@@ -2106,12 +2172,11 @@ class VpnBypass(object):
                 socket.getaddrinfo = _pinned_getaddrinfo
                 return True
 
+            # The tunnel itself works but the site does not answer through it:
+            # that is a site/side state, not a dead relay, so it is not
+            # blacklisted - only skipped for the rest of this run.
             log("  tunnel is up but the site is unreachable -> next server", "WARN")
             self.teardown()
-
-        self.mode = "failed"
-        self.detail = "all {0} VPN server(s) failed".format(len(self.attempts))
-        log(self.detail, "ERROR")
         return False
 
     # ---- tools ----
@@ -2160,37 +2225,90 @@ class VpnBypass(object):
         return True
 
     def _urls(self):
-        urls = [VPNOGATE_API]
+        urls = [VPNGATE_API]
         urls += list(VPNGATE_MIRRORS)
         raw = str(CONFIG.get("VPN_MIRRORS") or "")
         urls += [x.strip() for x in raw.split(",") if x.strip()]
         return urls
 
-    def fetch_servers(self):
-        servers = []
-        for url in self._urls():
-            try:
-                r = requests.get(url, timeout=25, headers={"User-Agent": USER_AGENT})
-                r.raise_for_status()
-                text = r.text
-            except Exception as e:
-                log("vpn list fetch failed ({0}): {1}".format(url.split("/")[2], e), "WARN")
-                continue
-            servers = parse_vpngate_csv(text) or parse_vpngate_json(text)
-            if servers:
-                if url != VPNOGATE_API:
-                    log("vpn list came from the mirror {0}".format(url.split("/")[2]))
-                break
-            log("vpn list empty from {0} -> next source".format(url.split("/")[2]), "WARN")
+    @staticmethod
+    def _source_label(url):
+        """Short but unique name for the log (owner/repo for github raw files)."""
+        try:
+            parts = url.split("/")
+            host = parts[2]
+        except Exception:
+            return str(url)
+        if host == "raw.githubusercontent.com" and len(parts) > 5:
+            return parts[3] + "/" + parts[4]
+        return host
 
+    def _fetch_one(self, url):
+        """KR servers out of one list source. Never raises, never fails the sweep."""
+        try:
+            r = requests.get(url, timeout=float(CONFIG.get("VPN_LIST_TIMEOUT_SEC") or 20),
+                             headers={"User-Agent": USER_AGENT})
+            r.raise_for_status()
+            text = r.text
+        except Exception as e:
+            log("vpn list fetch failed ({0}): {1}".format(self._source_label(url), e), "WARN")
+            return []
+        out = parse_vpngate_csv(text) or parse_vpngate_json(text)
+        if out:
+            log("vpn list {0}: {1} KR server(s)".format(self._source_label(url), len(out)))
+        else:
+            log("vpn list {0}: no KR server".format(self._source_label(url)), "WARN")
+        return out
+
+    def fetch_lists(self):
+        """Read every source at once and merge them into one Korean pool.
+
+        The sources are different snapshots of one directory, so they overlap
+        and each one also holds relays the others have dropped. Merging by ip
+        (keeping the best score) is what makes the pool wide; the order inside
+        the pool is then decided by the TCP probe, not by the score.
+        """
+        from concurrent.futures import ThreadPoolExecutor
+        urls = self._urls()
+        groups = []
+        with ThreadPoolExecutor(max_workers=max(1, min(8, len(urls)))) as pool:
+            for out in pool.map(self._fetch_one, urls):
+                if out:
+                    groups.append(out)
+        best = {}
+        for group in groups:
+            for s in group:
+                ip = str(s.get("ip") or "")
+                if not ip:
+                    continue
+                cur = best.get(ip)
+                if cur is None or int(s.get("score") or 0) > int(cur.get("score") or 0):
+                    best[ip] = s
+        merged = sorted(best.values(),
+                        key=lambda s: (int(s.get("score") or 0), int(s.get("speed") or 0)),
+                        reverse=True)
+        log("vpn pool: {0} unique KR server(s) merged from {1}/{2} source(s)".format(
+            len(merged), len(groups), len(urls)))
+        return merged
+
+    def fetch_servers(self):
+        servers = self.fetch_lists()
         if not servers:
             return []
         n = max(1, int(CONFIG["VPN_MAX_SERVERS"]))
-        servers = servers[:max(n, int(n * 1.5))]
+        _blacklist, preferred = self._memory()
         servers = self._apply_memory(servers)
-        servers = probe_candidates(servers, float(CONFIG.get("VPN_PROBE_TIMEOUT_SEC") or 0.9))
-        log("VPN Gate: {0} server(s) to try (probed first)".format(len(servers[:n])))
-        return servers[:n]
+        ordered = probe_candidates(servers,
+                                   float(CONFIG.get("VPN_PROBE_TIMEOUT_SEC") or 0.9),
+                                   int(CONFIG.get("VPN_PROBE_WORKERS") or 24))
+        if preferred:
+            first = [x for x in ordered if x.get("ip") == preferred]
+            if first:
+                ordered = first + [x for x in ordered if x.get("ip") != preferred]
+                log("vpn pool: the last good server {0} goes first".format(preferred))
+        log("VPN Gate KR pool: {0} server(s) to try (fastest first, cap {1})".format(
+            len(ordered[:n]), n))
+        return ordered[:n]
 
     # ---- blacklist / preferred server, kept in state.json ----
     def _memory(self):
@@ -2262,7 +2380,7 @@ class VpnBypass(object):
         self.watcher.vpn_blacklist[ip] = time.time() + ttl
 
     # ---- connect ----
-    def connect(self, server):
+    def connect(self, server, wait=None):
         ips = resolve_ipv4(self.host)
         if not ips:
             return False, "{0} DNS lookup failed".format(self.host)
@@ -2310,7 +2428,7 @@ class VpnBypass(object):
         except Exception as e:
             return False, "openvpn start failed: {0}".format(e)
 
-        ok, why = self._wait_connected(float(CONFIG["VPN_CONNECT_WAIT_SEC"]))
+        ok, why = self._wait_connected(float(wait or CONFIG["VPN_CONNECT_WAIT_SEC"]))
         if not ok:
             self._dump_logs()
             return False, why
