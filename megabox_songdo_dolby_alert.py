@@ -95,10 +95,19 @@ CONFIG = {
     "BACKOFF_BASE_SEC": 60,       # first backoff on 403/429/5xx (sec)
     "BACKOFF_MAX_SEC": 900,       # maximum backoff (sec)
 
+    # ---------- alerts ----------
+    "REALERT_MINUTES": 45,        # the same seat is not alerted again inside this window (min)
+    "NOTIFY_NEW_DATE": True,      # send one short notice when a new play date opens
+    "ALERT_BUTTONS": True,        # booking buttons under the alert (showtime / date)
+
     # ---------- misc ----------
     "LOG_FILE": "",                    # "" = no file logging
     "STATE_FILE": "state.json",        # state carried between runs
     "BOOKING_URL": "https://www.megabox.co.kr/booking",
+    # Opens the booking window with this showtime already selected (the link the
+    # official booking page itself hands out)
+    "BOOKING_URL_SEAT": "https://www.megabox.co.kr/bookingByPlaySchdlNo",
+    "STATE_KEEP_DAYS": 3,               # drop state entries older than this (days)
 
     # ---------- VPN fallback (when the site blocks overseas/cloud IPs) ----------
     # No VPN while a direct connection works; a free VPN Gate tunnel only when blocked.
@@ -236,12 +245,38 @@ def hhmm_to_minutes(t):
     return int(t[:2]) * 60 + int(t[2:4])
 
 
+def _retry_after_seconds(value):
+    """Retry-After header (seconds or HTTP date) -> seconds, 0 when absent."""
+    raw = str(value or "").strip()
+    if not raw:
+        return 0.0
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        pass
+    try:
+        when = datetime.strptime(raw, "%a, %d %b %Y %H:%M:%S %Z")
+        return max(0.0, (when - datetime.utcnow()).total_seconds())
+    except Exception:
+        return 0.0
+
+
+def show_date_of(schdl_no):
+    """playSchdlNo starts with YYMMDD (2603041561048 -> 260304)."""
+    digits = re.sub(r"\D", "", str(schdl_no or ""))
+    return digits[:6] if len(digits) >= 6 else ""
+
+
 # ======================================================================
 # 3) cinema client
 # ======================================================================
 
 class ApiError(Exception):
-    pass
+    """A request failed: network error, block, rate limit or a broken payload."""
+
+
+class SeatMapUnavailable(ApiError):
+    """The seat map came back empty/partial: retry later, never treat as 'no seat'."""
 
 
 class MegaboxClient(object):
@@ -260,6 +295,7 @@ class MegaboxClient(object):
         self._warmed = False
         self.cooldown_until = 0.0
         self.fail_count = 0
+        self.retry_after = 0.0
 
     # ---- internals ----
     def _pace(self):
@@ -288,22 +324,41 @@ class MegaboxClient(object):
             r = self.s.post(url, data=json.dumps(payload),
                             timeout=CONFIG["HTTP_TIMEOUT_SEC"])
         except requests.RequestException as e:
+            # A half-dead keep-alive connection is common on these endpoints:
+            # drop the session so the next attempt opens a fresh TLS connection.
+            self.reset_session()
             raise ApiError("network error: {0}".format(e))
 
         if r.status_code in (403, 429) or r.status_code >= 500:
+            self.retry_after = _retry_after_seconds(r.headers.get("Retry-After"))
             raise ApiError("HTTP {0} (blocked or rate limited)".format(r.status_code))
         if r.status_code != 200:
             raise ApiError("HTTP {0}".format(r.status_code))
 
+        # The site sometimes answers with a UTF-8 BOM; plain r.json() fails on that.
         try:
-            data = r.json()
+            data = json.loads(r.content.decode("utf-8-sig", "replace"))
         except ValueError:
             raise ApiError("JSON decode failed (response may be HTML or a block page)")
 
-        if isinstance(data, dict) and data.get("statCd") not in (None, 0) \
-                and not data.get("movieFormList") and not data.get("seatListSD01"):
-            raise ApiError("API error response: {0}".format(data.get("msg")))
+        # A response with none of the payload keys is an error answer (block page,
+        # wrong parameters), whatever the status code was.
+        known = ("movieFormList", "movieFormDeList", "movieList", "seatListSD01",
+                 "crtPlayTimeMap")
+        if isinstance(data, dict) and not any(k in data for k in known):
+            raise ApiError("API error response: {0}".format(data.get("msg") or data.get("statCd")))
         return data
+
+    def reset_session(self):
+        """Throw the cookies away so the next call starts a clean session."""
+        try:
+            self.s.close()
+        except Exception:
+            pass
+        headers = dict(self.s.headers)
+        self.s = requests.Session()
+        self.s.headers.update(headers)
+        self._warmed = False
 
     def ok(self):
         return time.time() >= self.cooldown_until
@@ -313,6 +368,10 @@ class MegaboxClient(object):
         wait = min(CONFIG["BACKOFF_MAX_SEC"],
                    CONFIG["BACKOFF_BASE_SEC"] * (2 ** min(self.fail_count - 1, 4)))
         wait += random.uniform(0, 15)
+        if self.retry_after:
+            # The server told us how long to stay away; respect it.
+            wait = max(wait, self.retry_after)
+            self.retry_after = 0.0
         self.cooldown_until = time.time() + wait
         log("{0} -> retry in {1:.0f}s (consecutive failures {2})".format(why, wait, self.fail_count), "WARN")
 
@@ -323,38 +382,110 @@ class MegaboxClient(object):
         self.cooldown_until = 0.0
 
     # ---- stage 1: showtimes + remaining seats ----
-    def schedule(self, play_de, movie_no):
-        payload = {
+    def _schedule_payload(self, play_de, movie_no, first=False):
+        """Payload of the booking page schedule call.
+
+        The DBC keys narrow the answer to the Dolby auditorium(s) of the branch,
+        the same way the booking page sends them; ``first`` asks for the date
+        list together with the showtimes.
+        """
+        kind = str(CONFIG["THEAB_KIND_CD"] or "").upper()
+        return {
             "playDe": play_de,
-            "movieNo1": movie_no,
+            "movieNo1": str(movie_no or ""),
             "brchNoListCnt": "1",
             "brchNo1": CONFIG["BRCH_NO"],
+            "areaCd1": kind,
+            "theabKindCd1": kind,
+            "spclbYn1": "Y",
+            "brchSpcl": kind,
+            "first": "Y" if first else "N",
         }
-        data = self._post(API_SCHEDULE, payload)
+
+    def schedule(self, play_de, movie_no, first=False):
+        data = self._post(API_SCHEDULE, self._schedule_payload(play_de, movie_no, first))
         open_dates = [x.get("playDe") for x in (data.get("movieFormDeList") or [])
                       if x.get("formAt") == "Y" and x.get("playDe")]
         server_time = data.get("crtPlayTimeMap") or {}
         return (data.get("movieFormList") or []), open_dates, server_time
 
+    def dolby_schedule(self, play_de, first=False):
+        """Schedule of the Dolby auditorium(s) alone: no movie filter needed."""
+        return self.schedule(play_de, "", first)
+
     # ---- stage 2: seat map ----
-    def seats(self, play_schdl_no):
+    def seats(self, play_schdl_no, rest_hint=0, total_hint=0):
+        """Seat map of one showtime.
+
+        An empty (or clearly partial) map while seats are still on sale is a
+        broken answer, not a hall without seats: raise SeatMapUnavailable so the
+        caller retries instead of forgetting the seats it already knew about.
+        """
         payload = {"playSchdlNo": play_schdl_no, "brchNo": CONFIG["BRCH_NO"]}
         data = self._post(API_SEATMAP, payload)
-        return data.get("seatListSD01") or []
+        seats = data.get("seatListSD01") or []
+        try:
+            rest = int(rest_hint or 0)
+        except (TypeError, ValueError):
+            rest = 0
+        try:
+            total = int(total_hint or 0)
+        except (TypeError, ValueError):
+            total = 0
+        if rest > 0 and not seats:
+            raise SeatMapUnavailable("empty seat map ({0} seat(s) still on sale)".format(rest))
+        if total > 0 and seats and len(seats) < total * 0.5:
+            raise SeatMapUnavailable(
+                "partial seat map ({0} entries for a {1}-seat hall)".format(len(seats), total))
+        return seats
 
     # ---- resolve the movie code ----
+    @staticmethod
+    def _find_movie_no(data, keyword):
+        """First movie code whose title contains the keyword (movieList / showtimes)."""
+        for key in ("movieList", "movieFormList"):
+            for m in (data.get(key) or []):
+                name = html.unescape(str(m.get("movieNm") or m.get("rpstMovieNm") or ""))
+                if keyword and keyword in name:
+                    no = m.get("movieNo") or m.get("rpstMovieNo")
+                    if no:
+                        log("movie code: {0} ({1})".format(name, no))
+                        return str(no)
+        return ""
+
     def resolve_movie_no(self, play_de):
-        """Find the movie code by keyword in the movie list."""
+        """Find the movie code by keyword; never let this stop the watch."""
         if CONFIG["MOVIE_NO"]:
             return str(CONFIG["MOVIE_NO"])
-        payload = {"playDe": play_de, "brchNoListCnt": "1", "brchNo1": CONFIG["BRCH_NO"]}
-        data = self._post(API_SCHEDULE, payload)
         keyword = CONFIG["MOVIE_KEYWORD"]
-        for m in (data.get("movieList") or []):
-            if keyword in (m.get("movieNm") or ""):
-                log("movie code: {0} ({1})".format(m.get("movieNm"), m.get("movieNo")))
-                return str(m.get("movieNo"))
-        raise ApiError("movie '{0}' not found in the cinema movie list.".format(keyword))
+
+        # 1) the movie list of the branch for today (as before)
+        try:
+            data = self._post(API_SCHEDULE, self._schedule_payload(play_de, "", first=True))
+            no = self._find_movie_no(data, keyword)
+            if no:
+                return no
+        except ApiError as e:
+            log("movie list read failed: {0}".format(e), "WARN")
+
+        # 2) the Dolby auditorium schedule of the branch, movie filter off:
+        #    still lists our movie's showtimes (and their movieNo) when the
+        #    movie list above does not carry it any more.
+        for offset in (0, 1, 2, 3):
+            de = (datetime.now() + timedelta(days=offset)).strftime("%Y%m%d")
+            try:
+                items, _, _ = self.dolby_schedule(de, first=(offset == 0))
+            except ApiError as e:
+                log("Dolby calendar read failed ({0}): {1}".format(fmt_de(de), e), "WARN")
+                continue
+            for item in items:
+                name = html.unescape(str(item.get("movieNm") or item.get("rpstMovieNm") or ""))
+                if keyword and keyword in name:
+                    no = item.get("movieNo") or item.get("rpstMovieNo")
+                    if no:
+                        log("movie code from the Dolby schedule: {0} ({1})".format(name, no))
+                        return str(no)
+        raise ApiError("movie '{0}' not found in the cinema schedule.".format(keyword))
 
 
 # ======================================================================
@@ -405,7 +536,7 @@ def telegram_check():
         return False
 
 
-def telegram_send(text, silent=False):
+def telegram_send(text, silent=False, buttons=None):
     token = CONFIG.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = str(CONFIG.get("TELEGRAM_CHAT_ID", "")).strip()
     if not token or not chat_id:
@@ -420,6 +551,8 @@ def telegram_send(text, silent=False):
         "disable_web_page_preview": True,
         "disable_notification": silent,
     }
+    if buttons:
+        payload["reply_markup"] = json.dumps({"inline_keyboard": buttons})
     for attempt in (1, 2):
         try:
             r = requests.post(url, data=payload, timeout=15)
@@ -433,6 +566,34 @@ def telegram_send(text, silent=False):
             log("telegram send exception({0}/2): {1}".format(attempt, e), "WARN")
             time.sleep(3)
     return False
+
+
+def booking_buttons(web_url, alt_url=None, alt_label="🗓 날짜로 열기"):
+    """Inline buttons that open the booking window (this showtime / this date)."""
+    if not CONFIG.get("ALERT_BUTTONS", True):
+        return []
+    row = []
+    if web_url:
+        row.append({"text": "🎟 예매창 열기", "url": web_url})
+    if alt_url:
+        row.append({"text": alt_label, "url": alt_url})
+    return [row] if row else []
+
+
+def deliver_alert(text, buttons=None, schdl_no="", before=None):
+    """Send now, or hold while the VPN tunnel is up and send after it ends.
+
+    Returns "sent", "queued" or "failed".
+    """
+    if TELEGRAM_DEFERRED["active"]:
+        TELEGRAM_DEFERRED["queue"].append({
+            "text": text,
+            "buttons": buttons,
+            "schdl_no": str(schdl_no or ""),
+            "before": set(before or ()),
+        })
+        return "queued"
+    return "sent" if telegram_send(text, buttons=buttons) else "failed"
 
 
 # ======================================================================
@@ -449,6 +610,7 @@ class Watcher(object):
 
         self.prev_rest = {}        # playSchdlNo -> remaining seat count
         self.alerted = {}          # playSchdlNo -> set(seat names)
+        self.alerted_at = {}       # "playSchdlNo|seat" -> epoch of the last alert
         self.last_seat_check = {}  # playSchdlNo -> epoch
         self.meta = {}             # playSchdlNo -> showtime info (for the message)
         self.seat_fail = {}        # playSchdlNo -> consecutive failures
@@ -492,6 +654,8 @@ class Watcher(object):
                                   for k, v in (st.get("prev_rest") or {}).items())
             self.alerted = dict((str(k), set(str(s) for s in (v or [])))
                                 for k, v in (st.get("alerted") or {}).items())
+            self.alerted_at = dict((str(k), float(v))
+                                   for k, v in (st.get("alerted_at") or {}).items())
             self.last_seat_check = dict((str(k), float(v))
                                         for k, v in (st.get("last_seat_check") or {}).items())
             self.vpn_fail_notified_at = float(st.get("vpn_fail_notified_at") or 0)
@@ -507,13 +671,29 @@ class Watcher(object):
             self.dates_refreshed_at = 0.0
             self.prev_rest = {}
             self.alerted = {}
+            self.alerted_at = {}
             self.last_seat_check = {}
+
+    def prune_state(self):
+        """Forget showtimes whose date is over so state.json stays small."""
+        try:
+            keep_days = int(CONFIG.get("STATE_KEEP_DAYS") or 3)
+        except (TypeError, ValueError):
+            keep_days = 3
+        cutoff = (datetime.now() - timedelta(days=keep_days)).strftime("%y%m%d")
+        for table in (self.prev_rest, self.alerted, self.last_seat_check, self.seat_fail):
+            for key in [k for k in table if show_date_of(k) and show_date_of(k) < cutoff]:
+                table.pop(key, None)
+        horizon = time.time() - max(1, keep_days) * 86400
+        for key in [k for k, ts in self.alerted_at.items() if float(ts or 0) < horizon]:
+            self.alerted_at.pop(key, None)
 
     def save_state(self):
         """Write the state.json the next run continues from."""
         path = self.state_path()
         if not path:
             return
+        self.prune_state()
         payload = {
             "updated_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
             "movie_no": self.movie_no,
@@ -521,6 +701,7 @@ class Watcher(object):
             "dates_refreshed_at": self.dates_refreshed_at,
             "prev_rest": self.prev_rest,
             "alerted": dict((k, sorted(v)) for k, v in self.alerted.items() if v),
+            "alerted_at": self.alerted_at,
             "last_seat_check": self.last_seat_check,
             "vpn_fail_notified_at": self.vpn_fail_notified_at,
         }
@@ -538,6 +719,28 @@ class Watcher(object):
 
     def is_priority(self, row, no):
         return row in self.prio_rows and self.prio_seat_lo <= no <= self.prio_seat_hi
+
+    def recently_alerted(self, schdl_no, seat, minutes=None):
+        """True when this seat was already alerted inside the cooldown window.
+
+        Seats churn: a cancelled seat is held by someone, released again a few
+        minutes later. Without this guard the same seat is announced on every
+        turn of that cycle.
+        """
+        if minutes is None:
+            try:
+                minutes = float(CONFIG.get("REALERT_MINUTES") or 0)
+            except (TypeError, ValueError):
+                minutes = 0
+        if minutes <= 0:
+            return False
+        ts = float(self.alerted_at.get("{0}|{1}".format(schdl_no, seat)) or 0)
+        return bool(ts) and (time.time() - ts) < minutes * 60
+
+    def mark_alerted_at(self, schdl_no, targets):
+        now = time.time()
+        for r, n in targets:
+            self.alerted_at["{0}|{1}{2}".format(schdl_no, r, n)] = now
 
     def in_time_window(self, start_time):
         m = hhmm_to_minutes(start_time)
@@ -568,15 +771,46 @@ class Watcher(object):
         if not force and (time.time() - self.dates_refreshed_at) < CONFIG["DATES_REFRESH_MINUTES"] * 60:
             return
         today = datetime.now().strftime("%Y%m%d")
-        _, open_dates, _ = self.c.schedule(today, self.movie_no)
+        open_dates = []
+        try:
+            _, open_dates, _ = self.c.schedule(today, self.movie_no, first=True)
+        except ApiError as e:
+            log("date list read failed: {0}".format(e), "WARN")
+        if not open_dates:
+            # The movie has no showtime on today's sheet (end of its run, or a new
+            # date opened before the movie was slotted): the Dolby calendar of the
+            # branch still says which dates are on sale.
+            try:
+                _, open_dates, _ = self.c.dolby_schedule(today, first=True)
+                if open_dates:
+                    log("no date for '{0}' on today's sheet -> using the Dolby calendar".format(
+                        CONFIG["MOVIE_KEYWORD"]))
+            except ApiError as e:
+                log("Dolby calendar read failed: {0}".format(e), "WARN")
         if open_dates:
             new = [d for d in open_dates if d not in self.open_dates]
-            if new and self.open_dates:
-                log("newly opened dates: {0}".format(", ".join(fmt_de(d) for d in new)))
+            had_previous = bool(self.open_dates)
             self.open_dates = open_dates
             self.dates_refreshed_at = time.time()
+            if new and had_previous:
+                log("newly opened dates: {0}".format(", ".join(fmt_de(d) for d in new)))
+                if CONFIG.get("NOTIFY_NEW_DATE", True):
+                    self.notify_new_dates(new)
             log("watching {0} date(s): {1}".format(
                 len(self.open_dates), ", ".join(fmt_de(d) for d in self.open_dates)))
+
+    def notify_new_dates(self, dates):
+        """One short notice when a date starts selling - before any seat check."""
+        days = ", ".join(fmt_de(d) for d in sorted(dates))
+        text = ("📅 송도 돌비 새 예매 날짜가 열렸어요\n\n"
+                "📅 {0}\n"
+                "🎬 {1}\n\n"
+                "좌석이 열리는 대로 목표 자리가 나오면 바로 알려드릴게요.").format(
+            days, CONFIG["MOVIE_KEYWORD"])
+        date_web = "{0}?rpstMovieNo={1}&brchNo1={2}&playDe={3}".format(
+            CONFIG["BOOKING_URL"], self.movie_no, CONFIG["BRCH_NO"], sorted(dates)[0])
+        result = deliver_alert(text, booking_buttons(date_web, None))
+        log("new-date notice: {0} ({1})".format(days, result))
 
     def pick_dates(self):
         n = int(CONFIG["DATES_PER_CYCLE"])
@@ -589,12 +823,19 @@ class Watcher(object):
         return picked
 
     # ---------- seat lookup ----------
-    def check_seats(self, schdl_no, force=False):
+    def check_seats(self, schdl_no, force=False, rest=0, total=0):
         now = time.time()
         last = self.last_seat_check.get(schdl_no, 0)
         if not force and (now - last) < 20:
             return None   # never read the same seat map twice within 20 s
-        seats = self.c.seats(schdl_no)
+        try:
+            seats = self.c.seats(schdl_no, rest_hint=rest, total_hint=total)
+        except SeatMapUnavailable as e:
+            # One clean retry with fresh cookies, then give up for this sweep.
+            log("seat map unusable ({0}) -> retry with a new session".format(e), "WARN")
+            self.c.reset_session()
+            time.sleep(1.5)
+            seats = self.c.seats(schdl_no, rest_hint=rest, total_hint=total)
         self.last_seat_check[schdl_no] = time.time()
         return seats
 
@@ -623,7 +864,7 @@ class Watcher(object):
         for r, n in targets:
             (prio if self.is_priority(r, n) else normal).append("{0}{1}".format(r, n))
 
-        # Find adjacent pairs - centre pairs first, otherwise at most 3
+        # Adjacent pairs, centre pairs first, otherwise at most 3
         pairs_prio, pairs_etc = [], []
         for i in range(len(targets) - 1):
             r1, n1 = targets[i]
@@ -635,6 +876,7 @@ class Watcher(object):
                 else:
                     pairs_etc.append(label)
         pairs = pairs_prio if pairs_prio else pairs_etc[:3]
+        pair_label = "2연석" if pairs else ""
 
         start = fmt_hhmm(meta.get("playStartTime"))
         end = fmt_hhmm(meta.get("playEndTime"))
@@ -648,7 +890,12 @@ class Watcher(object):
         scarce = total > 0 and (float(rest) / total) <= 0.30
 
         lines = []
-        lines.append("🚨 송도 돌비 취소표 발견!" if scarce else "🎯 송도 돌비 목표 좌석 발견")
+        if pairs_prio:
+            lines.append("🚨 송도 돌비 정중앙 2연석!")
+        elif scarce:
+            lines.append("🚨 송도 돌비 취소표 발견!")
+        else:
+            lines.append("🎯 송도 돌비 목표 좌석 발견")
         lines.append("")
         lines.append("📅 {0}  {1}~{2}".format(fmt_de(meta.get("playDe")), start, end))
         lines.append("🎬 {0}".format(meta.get("movieNm")))
@@ -662,54 +909,61 @@ class Watcher(object):
         if normal:
             lines.append("   · 그 외: " + ", ".join(normal))
         if pairs:
-            lines.append("🔗 연석: " + ", ".join(pairs))
+            lines.append("🔗 {0}: {1}".format(pair_label, ", ".join(pairs)))
         if new_seats:
             lines.append("")
             lines.append("🆕 새로 뜬 좌석: " + ", ".join(new_seats))
-        if prio:
+        if pairs_prio:
+            lines.append("")
+            lines.append("✅ 정중앙 2연석까지 있습니다. 두 자리로 바로 잡으세요!")
+        elif prio:
             lines.append("")
             lines.append("✅ H~J열 11~14번(정중앙)이 포함돼 있어요. 지금 바로 잡으세요!")
         lines.append("")
         lines.append("🎟 {0}".format(meta.get("deep_link") or CONFIG["BOOKING_URL"]))
+        if meta.get("deep_link_date"):
+            lines.append("🗓 {0}".format(meta["deep_link_date"]))
         return "\n".join(lines)
 
     def alert(self, meta, targets, new_seats, before=None):
         text = self.build_message(meta, targets, new_seats)
-        if TELEGRAM_DEFERRED["active"]:
-            # While the VPN is up, never touch telegram (the bot token).
-            # Queue the alert and send it over the normal route after the VPN is down.
-            TELEGRAM_DEFERRED["queue"].append({
-                "text": text,
-                "schdl_no": str(meta.get("playSchdlNo") or ""),
-                "before": set(before or ()),
-            })
-            log("alert queued (not sent while the VPN is up -> normal route at exit): {0} {1} -> {2}".format(
-                fmt_de(meta.get("playDe")), fmt_hhmm(meta.get("playStartTime")),
-                ", ".join("{0}{1}".format(r, n) for r, n in targets)))
+        buttons = booking_buttons(meta.get("deep_link"), meta.get("deep_link_date"))
+        result = deliver_alert(text, buttons,
+                               schdl_no=str(meta.get("playSchdlNo") or ""),
+                               before=before)
+        seat_text = ", ".join("{0}{1}".format(r, n) for r, n in targets)
+        if result != "failed":
             self.stats["sent"] += 1
-            self.save_state()
-            return True
-        ok = telegram_send(text)
-        if ok:
-            self.stats["sent"] += 1
+            self.mark_alerted_at(str(meta.get("playSchdlNo") or ""), targets)
             self.save_state()   # record at once so the same seat is not alerted twice
-        else:
-            self.stats["failed"] += 1
-        log(("alert sent: " if ok else "alert failed (retrying on the next sweep): ") +
-            "{0} {1} → {2}".format(fmt_de(meta.get("playDe")),
-                                   fmt_hhmm(meta.get("playStartTime")),
-                                   ", ".join("{0}{1}".format(r, n) for r, n in targets)))
-        return ok
+            if result == "queued":
+                log("alert queued (sent over the normal route after the VPN ends): "
+                    "{0} {1} -> {2}".format(fmt_de(meta.get("playDe")),
+                                            fmt_hhmm(meta.get("playStartTime")), seat_text))
+            else:
+                log("alert sent: {0} {1} -> {2}".format(
+                    fmt_de(meta.get("playDe")), fmt_hhmm(meta.get("playStartTime")), seat_text))
+            return True
+        self.stats["failed"] += 1
+        log("alert failed (retrying on the next sweep): {0} {1} -> {2}".format(
+            fmt_de(meta.get("playDe")), fmt_hhmm(meta.get("playStartTime")), seat_text))
+        return False
 
     # ---------- handle one showtime ----------
-    def handle_showtime(self, item, is_first_sweep):
+    def showtime_meta(self, item):
+        """Everything the alert needs about one showtime."""
         schdl_no = str(item.get("playSchdlNo"))
         try:
             rest = int(item.get("restSeatCnt"))
         except (TypeError, ValueError):
             rest = 0
-
-        meta = {
+        try:
+            total = int(item.get("totSeatCnt"))
+        except (TypeError, ValueError):
+            total = 0
+        params = "rpstMovieNo={0}&brchNo1={1}&playDe={2}".format(
+            self.movie_no, CONFIG["BRCH_NO"], item.get("playDe"))
+        return {
             "playSchdlNo": schdl_no,
             "playDe": item.get("playDe"),
             "playStartTime": item.get("playStartTime"),
@@ -718,10 +972,15 @@ class Watcher(object):
             "theabExpoNm": html.unescape(str(item.get("theabExpoNm") or "")),
             "playKindNm": html.unescape(str(item.get("playKindNm") or "")),
             "restSeatCnt": rest,
-            "totSeatCnt": item.get("totSeatCnt"),
-            "deep_link": "{0}?rpstMovieNo={1}&brchNo1={2}&playDe={3}".format(
-                CONFIG["BOOKING_URL"], self.movie_no, CONFIG["BRCH_NO"], item.get("playDe")),
+            "totSeatCnt": total,
+            "deep_link": "{0}?playSchdlNo={1}".format(CONFIG["BOOKING_URL_SEAT"], schdl_no),
+            "deep_link_date": "{0}?{1}".format(CONFIG["BOOKING_URL"], params),
         }
+
+    def handle_showtime(self, item, is_first_sweep):
+        schdl_no = str(item.get("playSchdlNo"))
+        meta = self.showtime_meta(item)
+        rest = meta["restSeatCnt"]
         self.meta[schdl_no] = meta
 
         prev = self.prev_rest.get(schdl_no)
@@ -748,7 +1007,14 @@ class Watcher(object):
             return
 
         try:
-            seats = self.check_seats(schdl_no)
+            seats = self.check_seats(schdl_no, rest=rest, total=meta["totSeatCnt"])
+        except SeatMapUnavailable as e:
+            # A broken/partial map must never wipe what we already know.
+            self.seat_fail[schdl_no] = self.seat_fail.get(schdl_no, 0) + 1
+            log("seat map unusable ({0} {1}): {2} (consecutive {3})".format(
+                fmt_de(meta["playDe"]), fmt_hhmm(meta["playStartTime"]), e,
+                self.seat_fail[schdl_no]), "WARN")
+            return
         except ApiError as e:
             self.seat_fail[schdl_no] = self.seat_fail.get(schdl_no, 0) + 1
             log("seat map read failed ({0} {1}): {2}".format(
@@ -763,13 +1029,16 @@ class Watcher(object):
         targets = self.target_seats(seats)
         names = ["{0}{1}".format(r, n) for r, n in targets]
         before = self.alerted.get(schdl_no, set())
-        new_seats = [s for s in names if s not in before]
+        new_seats = [s for s in names
+                     if s not in before and not self.recently_alerted(schdl_no, s)]
+        held = [s for s in names if s not in before and s not in new_seats]
 
         if targets:
             self.stats["found"] += 1
-            log("{0} {1} -> target seats {2} (reason: {3}, remaining {4})".format(
+            log("{0} {1} -> target seats {2} (reason: {3}, remaining {4}){5}".format(
                 fmt_de(meta["playDe"]), fmt_hhmm(meta["playStartTime"]),
-                ", ".join(names), reason, rest))
+                ", ".join(names), reason, rest,
+                " [not re-alerted: {0}]".format(", ".join(held)) if held else ""))
         elif reason != "periodic seat-map check":
             log("{0} {1} -> no target seat (reason: {2}, remaining {3})".format(
                 fmt_de(meta["playDe"]), fmt_hhmm(meta["playStartTime"]), reason, rest))
@@ -802,7 +1071,7 @@ class Watcher(object):
         dates = self.pick_dates()
         did_work = False
         for play_de in dates:
-            items, _, _ = self.c.schedule(play_de, self.movie_no)
+            items, _, _ = self.c.schedule(play_de, self.movie_no, first=(play_de == datetime.now().strftime("%Y%m%d")))
             self.stats["dates"] += 1
             eligible = [x for x in items if self.eligible(x)]
             self.stats["showtimes"] += len(eligible)
@@ -1327,7 +1596,7 @@ def flush_deferred_alerts(watcher=None):
     log("VPN window closed -> sending {0} queued alert(s) over the normal route".format(len(queue)))
     sent = failed = 0
     for it in queue:
-        if telegram_send(it["text"]):
+        if telegram_send(it["text"], buttons=it.get("buttons")):
             sent += 1
         else:
             failed += 1
@@ -1341,7 +1610,7 @@ def flush_deferred_alerts(watcher=None):
 
 
 def notify_scan_failure(watcher, reason):
-    """When scanning is impossible (blocked + VPN failed) notify at most every 6 hours."""
+    """When scanning is impossible, notify at most every 6 hours (silence is not ok)."""
     now = time.time()
     last = float(getattr(watcher, "vpn_fail_notified_at", 0) or 0)
     if now - last < 6 * 3600:
@@ -1349,8 +1618,6 @@ def notify_scan_failure(watcher, reason):
             datetime.fromtimestamp(last).strftime("%m-%d %H:%M") if last else "none"))
         return False
     text = ("⚠️ 송도 돌비 알리미 점검 실패\n\n"
-            "메가박스가 해외·클라우드 IP 접속을 막고 있고,\n"
-            "무료 한국 VPN 우회도 실패했습니다.\n\n"
             "사유: {0}\n\n"
             "10분마다 다시 시도합니다. 자리가 나면 바로 알려드릴게요.").format(reason)
     if telegram_send(text):
@@ -1411,6 +1678,8 @@ def main():
         fmt_hhmm(CONFIG["START_TIME_MIN"]), fmt_hhmm(CONFIG["START_TIME_MAX"]),
         " + late shows after midnight (24:30 etc.)" if CONFIG["INCLUDE_AFTER_MIDNIGHT"] else "",
         CONFIG["POLL_MIN_SEC"], CONFIG["POLL_MAX_SEC"]))
+    log("alerts: re-alert of the same seat after {0} min / new-date notice {1}".format(
+        CONFIG["REALERT_MINUTES"], "on" if CONFIG.get("NOTIFY_NEW_DATE", True) else "off"))
     dpm = int(CONFIG["DATES_PER_CYCLE"])
     log("dates per sweep: {0}{1}".format(
         dpm if dpm > 0 else "all", "" if dpm > 0 else " (many requests)"))
@@ -1442,6 +1711,8 @@ def main():
                 time.sleep(4)
         else:
             log("could not resolve the movie code. Check the network/settings.", "ERROR")
+            gh_annotate("Movie code could not be resolved (check MOVIE_KEYWORD).")
+            notify_scan_failure(watcher, "영화 코드를 찾지 못했습니다 ({0})".format(CONFIG["MOVIE_KEYWORD"]))
             return 1
 
         log("watch started (Ctrl+C to stop)")
