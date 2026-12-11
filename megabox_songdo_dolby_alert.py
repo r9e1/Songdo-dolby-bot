@@ -95,6 +95,8 @@ CONFIG = {
     "DATES_PER_CYCLE": 2,         # dates per sweep (0 = all open dates; more requests)
     "MIN_API_GAP_SEC": 2.5,       # minimum gap between API calls (sec)
     "API_GAP_JITTER": 0.6,        # random extra wait on top of the gap (0.6 = up to +60%)
+    "API_GAP_EXTRA_MIN": 0.2,     # human-like extra delay between calls (sec)
+    "API_GAP_EXTRA_MAX": 0.6,     #   ... up to this
     "DEEP_SCAN_MINUTES": 25,      # full seat-map scan of every showtime (min), unchanged or not
     "ALERT_ON_FIRST_SCAN": "priority",  # first sweep alert: all / priority / none
     "DATES_REFRESH_MINUTES": 10,  # how often to look for newly opened dates (min)
@@ -365,9 +367,17 @@ class MegaboxClient(object):
         jitter = float(CONFIG.get("API_GAP_JITTER") or 0)
         if jitter > 0:
             gap *= 1.0 + random.uniform(0.0, jitter)
+        try:
+            lo = float(CONFIG.get("API_GAP_EXTRA_MIN") or 0)
+            hi = float(CONFIG.get("API_GAP_EXTRA_MAX") or 0)
+        except (TypeError, ValueError):
+            lo = hi = 0
+        extra = random.uniform(min(lo, hi), max(lo, hi)) if hi > 0 else 0
         wait = self._last_call + gap - time.time()
         if wait > 0:
             time.sleep(wait)
+        if extra > 0:
+            time.sleep(extra)     # never a 0 ms burst of calls
         self._last_call = time.time()
 
     def _warmup(self):
@@ -1908,6 +1918,7 @@ class VpnBypass(object):
         self.logfile = ""
         self.console = ""
         self.deadline = time.time() + float(CONFIG.get("VPN_DEADLINE_SEC") or 300)
+        self.on_ip_change = None
         self.attempts = []
 
     # ---- used from outside ----
@@ -1985,6 +1996,7 @@ class VpnBypass(object):
             self._log_isolation()
             if probe_tcp(self.host, 6):
                 self._remember(s, True)
+                self._new_ip()
                 self.mode, self.ok = "vpn", True
                 self.detail = "via {0} ({1})".format(s["name"], s["ip"])
                 log("site reachable - VPN route confirmed ({0})".format(self.detail))
@@ -2107,6 +2119,20 @@ class VpnBypass(object):
             else:
                 log("vpn memory: last good server {0} is {1}".format(preferred, source), "WARN")
         return live
+
+    def _new_ip(self):
+        """A new tunnel IP gets a new http session and fresh cookies.
+
+        Cookies issued for one address and then sent from another look like a
+        hijacked session to a WAF, which can answer with a fake sold-out page.
+        """
+        if self.on_ip_change is None:
+            return
+        try:
+            self.on_ip_change()
+            log("vpn: new session for the new tunnel ip (cookies warmed again)")
+        except Exception as e:
+            log("vpn: session reset after the ip change failed ({0})".format(e), "WARN")
 
     def penalize_slow(self, reason):
         """Blacklist the current node when it answers, but too slowly."""
@@ -2311,6 +2337,7 @@ class VpnBypass(object):
             _run(["sudo", "-n", "pkill", "-f", "songdo-dolby-vpn"], timeout=8)
             log("openvpn stopped (pid {0})".format(pid or "-"))
             self.proc = None
+            self._new_ip()
         for ip in list(self.target_ips):
             rc, out = _run(["ip", "route", "get", ip], timeout=5)
             if "dev {0}".format(self.dev) in out:
@@ -2413,6 +2440,7 @@ def main():
     bypass = VpnBypass(watcher)
     client.vpn = bypass
     client.http_cache = watcher.http_cache
+    bypass.on_ip_change = client.reset_session
     try:
         bypass.prepare()
         if not bypass.ok:
