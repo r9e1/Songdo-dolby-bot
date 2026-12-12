@@ -1210,6 +1210,123 @@ def deliver_alert(text, schdl_no="", before=None, photo=None,
     return "failed"
 
 
+# ----------------------------------------------------------------------
+# read-only commands while only this cloud copy is running (normal mode)
+# ----------------------------------------------------------------------
+# The home PC is off and the cloud sweep runs every few minutes, so a single
+# getUpdates (timeout 0) per run gives "is it alive, which mode is it in"
+# an answer without the PC. Nothing here touches the watch: no setting is
+# changed, no seat is booked, and every failure stays inside this pass.
+#
+# The PC bot reads the same bot token with a long poll. While the PC runs
+# it collects commands first, so this pass sees only what nobody claimed;
+# it answers the few commands below and confirms the rest unread.
+
+# Commands answered here: /mode, /status (or the Korean name of the mode)
+# -> mode line, /help -> help. Nothing else is answered.
+TELEGRAM_COMMAND_REPLIES = {
+    "/mode": "status",
+    "mode": "status",
+    "현재모드": "status",
+    "/status": "status",
+    "status": "status",
+    "/help": "help",
+    "help": "help",
+    "/start": "help",
+}
+
+TELEGRAM_COMMAND_MAX_AGE_SEC = 3600   # a command older than this is not answered
+TELEGRAM_COMMAND_MAX_REPLIES = 3      # replies per run at most
+
+TELEGRAM_MODE_TEXT = "\U0001F422 현재 [일반 모드] 가동 중 (PC 오프라인 · GitHub 5분 백업 감시)"
+TELEGRAM_HELP_TEXT = (
+    "\U0001F422 [일반 모드] (PC 오프라인 · GitHub 5분 주기)\n"
+    "사용 가능: /mode, 현재모드, /status, /help\n"
+    "(KTX/SRT 및 실시간 제어는 PC 켜짐 시 \U0001F680 부스트 모드에서 작동)")
+
+
+def telegram_command_word(text):
+    """First word of a message, without the @bot suffix, lower case."""
+    words = str(text or "").strip().split()
+    if not words:
+        return ""
+    return words[0].split("@")[0].lower()
+
+
+def answer_telegram_commands(watcher):
+    """One getUpdates pass: reply to the mode / help commands.
+
+    Returns the number of replies sent. Every failure is logged and
+    swallowed: a command pass must never change the sweep, the VPN setup
+    or the exit code.
+    """
+    try:
+        token = str(CONFIG.get("TELEGRAM_BOT_TOKEN") or "").strip()
+        chat_id = str(CONFIG.get("TELEGRAM_CHAT_ID") or "").strip()
+        if not token or not chat_id:
+            return 0
+        try:
+            offset = int(getattr(watcher, "tg_cmd_offset", 0) or 0)
+        except (TypeError, ValueError):
+            offset = 0
+        r = requests.get(
+            "https://api.telegram.org/bot{0}/getUpdates".format(token),
+            params={"offset": offset, "timeout": 0, "limit": 20,
+                    "allowed_updates": json.dumps(["message"])},
+            timeout=15)
+        body = r.json()
+        if not body.get("ok"):
+            log("telegram getUpdates refused: {0}".format(body.get("description")), "WARN")
+            return 0
+        updates = body.get("result") or []
+        if not updates:
+            log("telegram commands: nothing new", "DEBUG")
+            return 0
+
+        newest = 0
+        for update in updates:
+            try:
+                newest = max(newest, int(update.get("update_id") or 0))
+            except (TypeError, ValueError):
+                pass
+
+        sent = 0
+        fresh_after = time.time() - TELEGRAM_COMMAND_MAX_AGE_SEC
+        for update in updates:
+            if sent >= TELEGRAM_COMMAND_MAX_REPLIES:
+                break
+            try:
+                msg = update.get("message") or {}
+                chat = msg.get("chat") or {}
+                if str(chat.get("id") or "") != chat_id:
+                    continue        # not this chat: read and dropped
+                if float(msg.get("date") or 0) < fresh_after:
+                    log("telegram commands: an old command is not answered", "DEBUG")
+                    continue
+                word = telegram_command_word(msg.get("text"))
+                kind = TELEGRAM_COMMAND_REPLIES.get(word)
+                if not kind:
+                    log("telegram commands: '{0}' is not answered in normal mode".format(word),
+                        "DEBUG")
+                    continue
+                text = TELEGRAM_MODE_TEXT if kind == "status" else TELEGRAM_HELP_TEXT
+                if telegram_send(text):
+                    sent += 1
+            except Exception as e:
+                log("telegram command skipped (ignored): {0}".format(e), "WARN")
+
+        # Confirm everything that was read, answered or not, so the next run
+        # starts after it instead of reading the same backlog again.
+        if newest:
+            watcher.tg_cmd_offset = newest + 1
+        if sent:
+            log("telegram commands answered: {0}".format(sent))
+        return sent
+    except Exception as e:
+        log("telegram command pass failed (ignored): {0}".format(e), "WARN")
+        return 0
+
+
 # ======================================================================
 # 5) watch logic
 # ======================================================================
@@ -1256,6 +1373,8 @@ class Watcher(object):
         self.first_seen_at = self.started_at
         self.telegram_checked_at = 0.0
         self.telegram_ok = False
+        # Next getUpdates offset for the read-only command pass (normal mode).
+        self.tg_cmd_offset = 0
         self.movie_no_saved_at = 0.0
         self._today_items = None    # (epoch, play_de, items) from refresh_dates
         self.sweep_summary = []       # [(playDe, start, rest, total)] of the last sweep
@@ -1313,6 +1432,7 @@ class Watcher(object):
                                   for k, v in (st.get("seat_fail") or {}).items())
             self.telegram_checked_at = float(st.get("telegram_checked_at") or 0)
             self.telegram_ok = bool(st.get("telegram_ok"))
+            self.tg_cmd_offset = int(st.get("tg_cmd_offset") or 0)
             # Backoff survives --once runs: a Retry-After / block cooldown
             # must still be honoured by the next scheduled run instead of
             # hammering the site again five minutes later. Only a cooldown a
@@ -1512,6 +1632,7 @@ class Watcher(object):
             "seat_fail": self.seat_fail,
             "telegram_checked_at": self.telegram_checked_at,
             "telegram_ok": self.telegram_ok,
+            "tg_cmd_offset": int(self.tg_cmd_offset or 0),
             "cooldown_until": float(getattr(self.c, "cooldown_until", 0) or 0),
             "cooldown_is_block": bool(getattr(self.c, "cooldown_is_block", False)),
             "client_fail_count": int(getattr(self.c, "fail_count", 0) or 0),
@@ -3315,6 +3436,10 @@ def main():
     watcher = Watcher(client)
     watcher.load_state()
     telegram_ok = telegram_check_cached(watcher)
+    # ---- read-only commands this cloud copy can answer on its own ----
+    # Runs before the VPN goes up (plain route) and does not touch the sweep.
+    if telegram_ok:
+        answer_telegram_commands(watcher)
     # ---- alerts the last run could not deliver (before the VPN goes up) ----
     if telegram_ok and watcher.pending_alerts:
         retry_pending_alerts(watcher)
