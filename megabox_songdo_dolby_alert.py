@@ -32,6 +32,7 @@ import html
 import io
 import json
 import os
+import platform
 import random
 import re
 import shutil
@@ -160,23 +161,103 @@ API_SEATMAP = "/on/oh/ohz/PcntSeatChoi/selectSeatList.do"
 # Set HC_PING_URL as a secret/env var; empty (the default) disables it.
 HC_PING_URL = os.environ.get("HC_PING_URL", "").strip()
 
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
+# ----------------------------------------------------------------------
+# one identity, naming the OS this script really runs on
+# ----------------------------------------------------------------------
+# A bot filter scores the User-Agent (and the Chrome client hints) against the
+# stack the request really comes from: a Linux kernel behind a macOS UA is a
+# mismatch even when the TLS handshake itself is Chrome's. So the UA platform
+# token and sec-ch-ua-platform are taken from the running OS - GitHub Actions
+# runners are Linux, the home PC is Windows - and nothing else about the
+# browser (family, version) is invented.
+RUN_OS = platform.system() or "Linux"
 
-# Rotated on a block/failure: the same header set on every request is an easy
-# thing for a WAF to remember.
-USER_AGENTS = (
-    USER_AGENT,
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/129.0.0.0 Safari/537.36 Edg/129.0.0.0",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 "
-    "(KHTML, like Gecko) Version/17.6 Safari/605.1.15",
-    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36",
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:130.0) Gecko/20100101 Firefox/130.0",
-)
+# UA platform token and the sec-ch-ua-platform value each OS sends.
+OS_UA_PLATFORM = {
+    "Linux": ("X11; Linux x86_64", '"Linux"'),
+    "Windows": ("Windows NT 10.0; Win64; x64", '"Windows"'),
+    "Darwin": ("Macintosh; Intel Mac OS X 10_15_7", '"macOS"'),
+}
+
+# Chrome version used when curl_cffi is absent (plain path only).
+DEFAULT_CHROME_MAJOR = "131"
+
+_CHROME_MAJOR_CACHE = {}
+
+
+def os_ua_platform(os_name=None):
+    """(ua platform token, sec-ch-ua-platform) of the running OS."""
+    name = str(os_name or RUN_OS or "").strip()
+    hit = OS_UA_PLATFORM.get(name)
+    if hit:
+        return hit
+    # Anything else is a unix-like kernel whose first packet looks like Linux
+    # (TTL 64), so the Linux token is the closer match than a Windows one.
+    return OS_UA_PLATFORM["Linux"]
+
+
+def _profile_chrome_version(profile):
+    """Chrome major version inside a curl_cffi profile name ('chrome154' -> '154')."""
+    name = str(profile or "").strip() or "chrome"
+    try:
+        from curl_cffi.requests import impersonate as _impersonate
+        name = _impersonate.resolve_latest_browser_type(name)
+    except Exception:
+        pass
+    m = re.search(r"(\d{2,3})", str(name or ""))
+    return m.group(1) if m else ""
+
+
+def chrome_major(profile=None):
+    """Chrome major version the transport actually copies ('chrome' -> '154').
+
+    curl_cffi names every profile after the Chrome build it imitates and sends
+    the matching client hints itself, so the User-Agent we put on top has to
+    carry the same number: chrome154 -> Chrome/154.0.0.0.
+    """
+    name = str(CONFIG.get("TLS_IMPERSONATE") if profile is None else profile).strip()
+    if name not in _CHROME_MAJOR_CACHE:
+        _CHROME_MAJOR_CACHE[name] = _profile_chrome_version(name)
+    return _CHROME_MAJOR_CACHE[name] or DEFAULT_CHROME_MAJOR
+
+
+def chrome_ua(version="", os_name=None):
+    """Chrome user agent for this OS at the given major version."""
+    token = os_ua_platform(os_name)[0]
+    return ("Mozilla/5.0 ({0}) AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/{1}.0.0.0 Safari/537.36").format(token, version or chrome_major())
+
+
+def chrome_hints(version="", os_name=None):
+    """Client hints a Chrome of this version sends, with this OS in the platform.
+
+    The brand list is the one the impersonation sends for the same version.
+    """
+    ver = version or chrome_major()
+    return {
+        "sec-ch-ua": ('"Chromium";v="{0}", "Google Chrome";v="{0}", '
+                      '"Not A(Brand";v="99"').format(ver),
+        "sec-ch-ua-mobile": "?0",
+        "sec-ch-ua-platform": os_ua_platform(os_name)[1],
+    }
+
+
+def ua_profiles():
+    """Rotatable (user agent, client hints) pairs, every one of this OS.
+
+    Rotated on a block/failure: the same header set on every request is an
+    easy thing for a WAF to remember. Only the Chrome version changes, so
+    the OS and the browser family never contradict each other.
+    """
+    ver = chrome_major()
+    versions = [ver]
+    if str(ver).isdigit():
+        versions += [str(max(1, int(ver) - n)) for n in (1, 2)]
+    return [(chrome_ua(v), chrome_hints(v)) for v in versions]
+
+
+# One identity per session (a UA that changes mid-session is itself a signal).
+USER_AGENT = chrome_ua()
 
 WEEKDAY_KR = ["월", "화", "수", "목", "금", "토", "일"]
 
@@ -360,7 +441,7 @@ class MegaboxClient(object):
         self.s, self.impersonated = new_http_session()
         # One user agent for the whole session: changing it per request is itself
         # a bot signal. A new session picks a new one.
-        self.session_ua = random.choice(USER_AGENTS)
+        self.session_ua, self.session_hints = random.choice(ua_profiles())
         self.s.headers.update(self._default_headers())
         self._last_call = 0.0
         self._warmed = False
@@ -377,10 +458,14 @@ class MegaboxClient(object):
     def _default_headers(self):
         """Headers matching the transport actually in use.
 
-        curl_cffi impersonation supplies its own Chrome user agent and
-        client hints; forcing a (possibly Safari/Firefox) User-Agent on
-        top of a Chrome TLS fingerprint is exactly the mismatch a WAF
-        looks for, so only plain requests get an explicit UA.
+        Both paths name the OS this script runs on. Plain requests gets a
+        full identity (UA plus the Chrome client hints of that same version).
+        The curl_cffi path keeps the profile's TLS/h2 and brand list, and only
+        the UA platform token and sec-ch-ua-platform are replaced: the profile
+        itself names macOS (chrome154), while a GitHub runner is Linux, and a
+        UA that disagrees with the TCP stack is exactly the mismatch a WAF
+        scores. Only the platform is touched, so a Chrome UA never lands on a
+        Safari/Firefox identity.
         """
         headers = {
             "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
@@ -390,8 +475,15 @@ class MegaboxClient(object):
             "Accept": "application/json, text/javascript, */*; q=0.01",
             "Content-Type": "application/json; charset=UTF-8",
         }
-        if not self.impersonated:
+        if self.impersonated:
+            headers["User-Agent"] = chrome_ua()
+            headers["sec-ch-ua-platform"] = os_ua_platform()[1]
+        else:
             headers["User-Agent"] = self.session_ua
+            headers.update(self.session_hints)
+        log("session identity: os={0} ua={1} platform={2}".format(
+            RUN_OS, headers["User-Agent"],
+            headers.get("sec-ch-ua-platform", "-")), "DEBUG")
         return headers
 
     # ---- internals ----
@@ -601,7 +693,7 @@ class MegaboxClient(object):
         pinned = bool(globals().get("VPN_ROUTE_PIN"))
         self.s, self.impersonated = new_http_session(
             prefer_plain=self.tls_disabled or pinned)
-        self.session_ua = random.choice(USER_AGENTS)
+        self.session_ua, self.session_hints = random.choice(ua_profiles())
         self.s.headers.update(self._default_headers())
         self._schedule_cache.clear()
         self._warmed = False
@@ -3200,6 +3292,8 @@ def main():
     log("watch starting: DOLBY auditorium seat monitor")
     log("movie: {0} / branch {1} / auditorium {2}".format(
         CONFIG["MOVIE_KEYWORD"], CONFIG["BRCH_NO"], CONFIG["THEAB_KIND_CD"]))
+    log("fingerprint: {0} UA / Chrome {1} (the OS this script runs on)".format(
+        RUN_OS, chrome_major()))
     log("target seats: rows {0} {1}~{2} (★ rows {3} {4}~{5})".format(
         CONFIG["TARGET_ROWS"], CONFIG["TARGET_SEAT_MIN"], CONFIG["TARGET_SEAT_MAX"],
         CONFIG["PRIORITY_ROWS"], CONFIG["PRIORITY_SEAT_MIN"], CONFIG["PRIORITY_SEAT_MAX"]))
