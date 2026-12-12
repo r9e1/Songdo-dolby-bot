@@ -74,7 +74,7 @@ CONFIG = {
     "START_TIME_MAX": "2359",     # up to 23:59
     "INCLUDE_AFTER_MIDNIGHT": True,   # True = also watch late shows after midnight (24:30)
     "BOOKING_CLOSE_MINUTES": 20,      # ignore a showtime that starts inside this window (min)
-    "SOFT_DEADLINE_SEC": 130,         # stop a sweep this long after it started, finish next run
+    "SOFT_DEADLINE_SEC": 120,         # stop a sweep this long after it started, finish next run
 
     # ---------- target seats ----------
     # Seat names as shown on screen (e.g. H14 -> row H, number 14)
@@ -100,7 +100,10 @@ CONFIG = {
     "DEEP_SCAN_MINUTES": 25,      # full seat-map scan of every showtime (min), unchanged or not
     "ALERT_ON_FIRST_SCAN": "priority",  # first sweep alert: all / priority / none
     "DATES_REFRESH_MINUTES": 10,  # how often to look for newly opened dates (min)
-    "HTTP_TIMEOUT_SEC": 20,       # request timeout
+    "SCHEDULE_CACHE_SEC": 20,     # reuse an identical schedule answer inside one run
+    "TELEGRAM_CHECK_HOURS": 6,    # getMe at most this often (cached in state.json)
+    "MOVIE_NO_TTL_HOURS": 24,     # a stored movie code older than this is re-resolved
+    "HTTP_TIMEOUT_SEC": 15,       # request timeout
     "LATENCY_WARN_SEC": 4,        # a 200 that takes longer than this is a slow node
     "LATENCY_LIMIT": 5,           # this many slow answers in a row -> blacklist the node
     "BACKOFF_BASE_SEC": 60,       # first backoff on 403/429/5xx (sec)
@@ -141,7 +144,7 @@ CONFIG = {
     "VPN_BLACKLIST_HOURS": 3,          # skip a failed server IP for this long
     "VPN_LIST_TIMEOUT_SEC": 20,        # per list source timeout (sec)
     "VPN_MIRRORS": "",                 # extra VPN list urls (comma separated)
-    "VPN_DEADLINE_SEC": 330,           # VPN setup budget (sec), inside the 8 min job limit
+    "VPN_DEADLINE_SEC": 240,           # VPN setup budget (sec), inside the 8 min job limit
 }
 
 ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
@@ -351,18 +354,7 @@ class MegaboxClient(object):
         # One user agent for the whole session: changing it per request is itself
         # a bot signal. A new session picks a new one.
         self.session_ua = random.choice(USER_AGENTS)
-        headers = {
-            "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
-            "Referer": BASE_URL + "/on/oh/ohb/SimpleBooking/simpleBookingPage.do",
-            "Origin": BASE_URL,
-            "X-Requested-With": "XMLHttpRequest",
-            "Accept": "application/json, text/javascript, */*; q=0.01",
-            "Content-Type": "application/json; charset=UTF-8",
-        }
-        if not self.impersonated:
-            # curl_cffi already sends the matching Chrome user agent
-            headers["User-Agent"] = self.session_ua
-        self.s.headers.update(headers)
+        self.s.headers.update(self._default_headers())
         self._last_call = 0.0
         self._warmed = False
         self.cooldown_until = 0.0
@@ -372,6 +364,27 @@ class MegaboxClient(object):
         self.slow_calls = 0
         self.vpn = None
         self.http_cache = {}      # request key -> {"etag": ..., "last_modified": ...}
+        self._schedule_cache = {}  # (play_de, movie_no, first) -> (epoch, result)
+
+    def _default_headers(self):
+        """Headers matching the transport actually in use.
+
+        curl_cffi impersonation supplies its own Chrome user agent and
+        client hints; forcing a (possibly Safari/Firefox) User-Agent on
+        top of a Chrome TLS fingerprint is exactly the mismatch a WAF
+        looks for, so only plain requests get an explicit UA.
+        """
+        headers = {
+            "Accept-Language": "ko-KR,ko;q=0.9,en-US;q=0.8,en;q=0.7",
+            "Referer": BASE_URL + "/on/oh/ohb/SimpleBooking/simpleBookingPage.do",
+            "Origin": BASE_URL,
+            "X-Requested-With": "XMLHttpRequest",
+            "Accept": "application/json, text/javascript, */*; q=0.01",
+            "Content-Type": "application/json; charset=UTF-8",
+        }
+        if not self.impersonated:
+            headers["User-Agent"] = self.session_ua
+        return headers
 
     # ---- internals ----
     def _pace(self):
@@ -385,11 +398,13 @@ class MegaboxClient(object):
         except (TypeError, ValueError):
             lo = hi = 0
         extra = random.uniform(min(lo, hi), max(lo, hi)) if hi > 0 else 0
-        wait = self._last_call + gap - time.time()
+        # The human-like extra is part of the gap measured from the last
+        # call start, not an extra sleep after it: a call that already
+        # took longer than gap+extra must not pay the extra again. The
+        # minimum spacing itself is unchanged (block avoidance).
+        wait = self._last_call + gap + extra - time.time()
         if wait > 0:
             time.sleep(wait)
-        if extra > 0:
-            time.sleep(extra)     # never a 0 ms burst of calls
         self._last_call = time.time()
 
     def _warmup(self):
@@ -401,11 +416,19 @@ class MegaboxClient(object):
         """
         if self._warmed:
             return
+        # One page is enough to collect cookies and look like a visitor;
+        # the second page is only a fallback when the first one fails.
+        # (Every reset_session re-warms, and a VPN run resets per server,
+        # so the second GET was paid again and again.)
         for path in ("/on/oh/ohb/SimpleBooking/simpleBookingPage.do", "/booking"):
             try:
                 self._pace()
                 timeout = 8 if self.impersonated else CONFIG["HTTP_TIMEOUT_SEC"]
-                self.s.get(BASE_URL + path, timeout=timeout)
+                r = self.s.get(BASE_URL + path, timeout=timeout)
+                if getattr(r, "status_code", 200) < 400:
+                    break
+                log("session warm-up HTTP {0} on {1} (trying fallback)".format(
+                    r.status_code, path), "WARN")
             except Exception as e:
                 if self.impersonated:
                     # libcurl inside the tunnel is the usual suspect: switch the whole
@@ -469,13 +492,13 @@ class MegaboxClient(object):
         return headers
 
     def _post(self, path, payload, cache_key=None):
-        """One request with a 1-2-4-8 s ladder for transient trouble.
+        """One request with a 1-2-4 s ladder for transient trouble.
 
         A block is never retried here: it is reported to the sweep, which backs
         off and counts it. A curl_cffi session that cannot reach the tunnel is
         dropped for the rest of the run and plain requests takes over.
         """
-        for wait in (1, 2, 4, 8):
+        for wait in (1, 2, 4):
             try:
                 return self._post_once(path, payload, cache_key)
             except (NotModified, Blocked):
@@ -553,17 +576,26 @@ class MegaboxClient(object):
         return data
 
     def reset_session(self):
-        """Throw the cookies away so the next call starts a clean session."""
-        headers = dict(self.s.headers)
+        """Throw the cookies away so the next call starts a clean session.
+
+        Headers are rebuilt, never copied from the old session: copying
+        carried a stale User-Agent / client hints / Cookie into a session
+        whose TLS fingerprint may have changed, which is a bot signal.
+        While a VPN route pin is active, plain requests is forced:
+        VPN_ROUTE_PIN patches socket.getaddrinfo, which libcurl (curl_cffi)
+        does not use, so an impersonated session could resolve the site
+        host outside the tunnel and bypass the split route entirely.
+        """
         try:
             self.s.close()
         except Exception:
             pass
-        self.s, self.impersonated = new_http_session(prefer_plain=self.tls_disabled)
+        pinned = bool(globals().get("VPN_ROUTE_PIN"))
+        self.s, self.impersonated = new_http_session(
+            prefer_plain=self.tls_disabled or pinned)
         self.session_ua = random.choice(USER_AGENTS)
-        if not self.impersonated:
-            headers["User-Agent"] = self.session_ua
-        self.s.headers.update(headers)
+        self.s.headers.update(self._default_headers())
+        self._schedule_cache.clear()
         self._warmed = False
 
     def ok(self):
@@ -575,8 +607,10 @@ class MegaboxClient(object):
                    CONFIG["BACKOFF_BASE_SEC"] * (2 ** min(self.fail_count - 1, 4)))
         wait += random.uniform(0, 15)
         if self.retry_after:
-            # The server told us how long to stay away; respect it.
-            wait = max(wait, self.retry_after)
+            # The server told us how long to stay away; respect it, but
+            # cap it so one huge Retry-After cannot silence the monitor
+            # for longer than the configured maximum backoff.
+            wait = max(wait, min(self.retry_after, float(CONFIG["BACKOFF_MAX_SEC"])))
             self.retry_after = 0.0
         self.ua_index = 0
         self.slow_calls = 0
@@ -617,6 +651,18 @@ class MegaboxClient(object):
         }
 
     def schedule(self, play_de, movie_no, first=False):
+        # verify_access, resolve_movie_no and refresh_dates ask the same
+        # question back to back inside one run. Reusing an identical
+        # answer for a few seconds removes those duplicate calls without
+        # changing what a sweep sees (seat counts are seconds old at
+        # most, and any session/IP change clears the cache).
+        key = (str(play_de), str(movie_no or ""), bool(first))
+        ttl = float(CONFIG.get("SCHEDULE_CACHE_SEC") or 0)
+        if ttl > 0:
+            hit = self._schedule_cache.get(key)
+            if hit and (time.time() - hit[0]) < ttl:
+                forms, open_dates, server_time = hit[1]
+                return list(forms), list(open_dates), dict(server_time)
         data = self._post(API_SCHEDULE, self._schedule_payload(play_de, movie_no, first))
         forms = data.get("movieFormList")
         if not first and forms is None:
@@ -626,7 +672,10 @@ class MegaboxClient(object):
         open_dates = [x.get("playDe") for x in (data.get("movieFormDeList") or [])
                       if x.get("formAt") == "Y" and x.get("playDe")]
         server_time = data.get("crtPlayTimeMap") or {}
-        return (forms or []), open_dates, server_time
+        result = ((forms or []), open_dates, server_time)
+        if ttl > 0:
+            self._schedule_cache[key] = (time.time(), result)
+        return list(result[0]), list(result[1]), dict(result[2])
 
     def dolby_schedule(self, play_de, first=False):
         """Schedule of the Dolby auditorium(s) alone: no movie filter needed."""
@@ -696,10 +745,12 @@ class MegaboxClient(object):
             return str(CONFIG["MOVIE_NO"])
         keyword = CONFIG["MOVIE_KEYWORD"]
 
-        # 1) the movie list of the branch for today (as before)
+        # 1) the movie list of the branch for today (as before). Via
+        # schedule() so the identical verify_access answer is reused
+        # instead of asking the server the same thing twice.
         try:
-            data = self._post(API_SCHEDULE, self._schedule_payload(play_de, "", first=True))
-            no = self._find_movie_no(data, keyword)
+            forms, _, _ = self.schedule(play_de, "", first=True)
+            no = self._find_movie_no({"movieFormList": forms}, keyword)
             if no:
                 return no
         except ApiError as e:
@@ -745,6 +796,30 @@ def gh_summary(markdown):
             f.write(markdown.rstrip() + "\n")
     except Exception:
         pass
+
+
+def telegram_check_cached(watcher):
+    """telegram_check at most once per TELEGRAM_CHECK_HOURS (state.json).
+
+    A --once run every few minutes does not need a getMe every time:
+    the token does not change between runs, and a real send failure is
+    still logged by telegram_send itself. Only a successful check is
+    cached, so a broken token is re-checked (and re-annotated) each run.
+    """
+    try:
+        hours = float(CONFIG.get("TELEGRAM_CHECK_HOURS") or 0)
+    except (TypeError, ValueError):
+        hours = 0
+    checked_at = float(getattr(watcher, "telegram_checked_at", 0) or 0)
+    if hours > 0 and checked_at and getattr(watcher, "telegram_ok", False) \
+            and (time.time() - checked_at) < hours * 3600:
+        log("telegram bot check skipped (verified {0:.0f} min ago)".format(
+            (time.time() - checked_at) / 60.0), "DEBUG")
+        return True
+    ok = telegram_check()
+    watcher.telegram_checked_at = time.time()
+    watcher.telegram_ok = bool(ok)
+    return ok
 
 
 def telegram_check():
@@ -1040,6 +1115,10 @@ class Watcher(object):
         # state.json; without it every --once run would reset the clock
         # to its own start and the 12h heartbeat could never fire.
         self.first_seen_at = self.started_at
+        self.telegram_checked_at = 0.0
+        self.telegram_ok = False
+        self.movie_no_saved_at = 0.0
+        self._today_items = None    # (epoch, play_de, items) from refresh_dates
         self.sweep_summary = []       # [(playDe, start, rest, total)] of the last sweep
 
     # ---------- state file (carried between runs) ----------
@@ -1087,9 +1166,32 @@ class Watcher(object):
             self.http_cache = dict((str(k), dict(v or {}))
                                    for k, v in (st.get("http_cache") or {}).items())
             self.pending_notice = set(str(d) for d in (st.get("pending_notice") or []))
+            self.seat_fail = dict((str(k), int(v))
+                                  for k, v in (st.get("seat_fail") or {}).items())
+            self.telegram_checked_at = float(st.get("telegram_checked_at") or 0)
+            self.telegram_ok = bool(st.get("telegram_ok"))
+            # Backoff survives --once runs: a Retry-After / block cooldown
+            # must still be honoured by the next scheduled run instead of
+            # hammering the site again five minutes later.
+            cooldown = float(st.get("cooldown_until") or 0)
+            if cooldown > time.time() and self.c is not None:
+                self.c.cooldown_until = cooldown
+                self.c.fail_count = int(st.get("client_fail_count") or 0)
+                log("backoff restored: {0:.0f}s of cooldown left".format(
+                    cooldown - time.time()), "WARN")
             mv = str(st.get("movie_no") or "").strip()
-            if mv and not str(CONFIG.get("MOVIE_NO") or "").strip():
+            self.movie_no_saved_at = float(st.get("movie_no_saved_at") or 0)
+            try:
+                ttl = float(CONFIG.get("MOVIE_NO_TTL_HOURS") or 24) * 3600
+            except (TypeError, ValueError):
+                ttl = 24 * 3600
+            fresh = bool(self.movie_no_saved_at) and \
+                (time.time() - self.movie_no_saved_at) < ttl
+            same_movie = str(st.get("movie_keyword") or "") == str(CONFIG.get("MOVIE_KEYWORD") or "")
+            if mv and fresh and same_movie and not str(CONFIG.get("MOVIE_NO") or "").strip():
                 CONFIG["MOVIE_NO"] = mv
+            elif mv:
+                log("stored movie code ignored (stale or for another movie); re-resolving")
             log("state restored: saved {0} / dates {1} / showtimes {2} / alerts {3}".format(
                 st.get("updated_at") or "?", len(self.open_dates),
                 len(self.prev_rest), len(self.alerted)))
@@ -1256,6 +1358,13 @@ class Watcher(object):
             "vpn_preferred_ip": self.vpn_preferred_ip,
             "http_cache": self.http_cache,
             "pending_notice": sorted(self.pending_notice),
+            "seat_fail": self.seat_fail,
+            "telegram_checked_at": self.telegram_checked_at,
+            "telegram_ok": self.telegram_ok,
+            "cooldown_until": float(getattr(self.c, "cooldown_until", 0) or 0),
+            "client_fail_count": int(getattr(self.c, "fail_count", 0) or 0),
+            "movie_no_saved_at": self.movie_no_saved_at or time.time(),
+            "movie_keyword": CONFIG.get("MOVIE_KEYWORD"),
         }
         tmp = path + ".tmp"
         try:
@@ -1376,6 +1485,13 @@ class Watcher(object):
         if str(item.get("theabKindCd") or "").upper() != CONFIG["THEAB_KIND_CD"].upper():
             if CONFIG["THEAB_NAME_KEYWORD"].upper() not in str(item.get("theabExpoNm") or "").upper():
                 return False
+        # A stored/resolved movie code can go stale (re-release, code
+        # reuse). When the answer carries a title, it must still match
+        # the keyword; items without a title are judged as before.
+        title = html.unescape(str(item.get("movieNm") or item.get("rpstMovieNm") or ""))
+        keyword = str(CONFIG.get("MOVIE_KEYWORD") or "")
+        if title and keyword and keyword not in title:
+            return False
         if item.get("bokdAbleAt") != "Y":
             return False
         if str(item.get("brchBokdUnableAt") or "N") == "Y":
@@ -1407,8 +1523,12 @@ class Watcher(object):
         read_ok = False
         read_failed = False
         try:
-            _, open_dates, _ = self.c.schedule(today, self.movie_no, first=True)
+            forms, open_dates, _ = self.c.schedule(today, self.movie_no, first=True)
             read_ok = True
+            if forms:
+                # cycle() would ask for today's showtimes again seconds
+                # later; hand it this answer instead when it has one.
+                self._today_items = (time.time(), today, list(forms))
         except ApiError as e:
             read_failed = True
             log("date list read failed: {0}".format(e), "WARN")
@@ -1811,14 +1931,20 @@ class Watcher(object):
                 break
             # first=N with a date: the answer is the showtime list of that date
             # (with first=Y the server only fills the date list, per the page payload)
-            try:
-                items, _, _ = self.c.schedule(play_de, self.movie_no)
-            except ApiError as e:
-                # Keep the state of this date untouched: a failed read must never
-                # look like "the seats are gone", which would re-alert next time.
-                last_error = e
-                log("{0}: schedule read failed ({1}) - state kept".format(fmt_de(play_de), e), "WARN")
-                continue
+            cached = self._today_items
+            if cached and cached[1] == play_de and cached[2] \
+                    and (time.time() - cached[0]) < 60:
+                items = list(cached[2])
+                self._today_items = None
+            else:
+                try:
+                    items, _, _ = self.c.schedule(play_de, self.movie_no)
+                except ApiError as e:
+                    # Keep the state of this date untouched: a failed read must never
+                    # look like "the seats are gone", which would re-alert next time.
+                    last_error = e
+                    log("{0}: schedule read failed ({1}) - state kept".format(fmt_de(play_de), e), "WARN")
+                    continue
             ok_dates += 1
             self.stats["dates"] += 1
             eligible = [x for x in items if self.eligible(x)]
@@ -2147,6 +2273,44 @@ def parse_vpngate_json(text):
     return out
 
 
+# Directives in a mirror-supplied .ovpn that can run code or take over
+# the host when openvpn runs under sudo. The config comes from public
+# mirrors, so it is untrusted input: strip these lines (outside inline
+# <ca>/<cert>/<key> blocks) and also pass --script-security 0.
+_OVPN_DANGEROUS = frozenset((
+    "up", "down", "route-up", "route-down", "ipchange", "plugin",
+    "script-security", "management", "management-client",
+    "auth-user-pass-verify", "client-connect", "client-disconnect",
+    "learn-address", "tls-verify", "setenv", "daemon", "log", "log-append",
+    "status", "writepid", "cd", "chroot", "user", "group", "tmp-dir",
+    "askpass", "auth-user-pass", "http-proxy", "socks-proxy",
+    "route", "route-gateway", "redirect-gateway", "dhcp-option",
+    "block-outside-dns", "register-dns",
+))
+
+
+def sanitize_ovpn_config(cfg):
+    """Return the config with host-affecting directives removed."""
+    out = []
+    in_block = False
+    removed = 0
+    for line in str(cfg or "").splitlines():
+        stripped = line.strip()
+        if stripped.startswith("<") and not stripped.startswith("</"):
+            in_block = True
+        elif stripped.startswith("</"):
+            in_block = False
+        if not in_block and stripped and not stripped.startswith(("#", ";")):
+            directive = stripped.split(None, 1)[0].lower().lstrip("-")
+            if directive in _OVPN_DANGEROUS:
+                removed += 1
+                continue
+        out.append(line)
+    if removed:
+        log("ovpn config sanitized: {0} dangerous directive(s) removed".format(removed), "WARN")
+    return "\n".join(out) + "\n"
+
+
 class VpnBypass(object):
     """Fall back to a free VPN for the site host only, when direct access is blocked."""
 
@@ -2274,13 +2438,14 @@ class VpnBypass(object):
 
         for idx, s in enumerate(servers, 1):
             ip = str(s.get("ip") or "")
-            if ip in self.tried:
+            tried_key = (ip, str(s.get("port") or ""), str(s.get("proto") or "").lower())
+            if tried_key in self.tried:
                 continue
             if time.time() > self.deadline:
                 log("VPN setup budget ({0}s) reached after {1} attempt(s) -> stopping".format(
                     CONFIG["VPN_DEADLINE_SEC"], len(self.attempts)), "WARN")
                 break
-            self.tried.add(ip)
+            self.tried.add(tried_key)
             left = len(servers) - idx + 1
             wait = float(CONFIG["VPN_CONNECT_WAIT_SEC"])
             if left > 20:
@@ -2351,11 +2516,17 @@ class VpnBypass(object):
         if not found:
             log("openvpn missing -> installing it with apt-get", "INFO")
             t0 = time.time()
-            rc, out = _run(["sudo", "-n", "apt-get", "update", "-qq"], timeout=180)
+            # apt must fit inside the VPN deadline with room left to try
+            # servers afterwards; the old 180+240s could eat the whole
+            # 8-minute job before a single server was attempted.
+            budget = max(30.0, self.deadline - time.time() - 90)
+            rc, out = _run(["sudo", "-n", "apt-get", "update", "-qq"],
+                           timeout=int(min(60, budget * 0.4)))
             if rc != 0:
                 log("apt-get update failed (continuing): {0}".format(out[-300:]), "WARN")
             rc, out = _run(["sudo", "-n", "apt-get", "install", "-y", "-qq",
-                            "--no-install-recommends", "openvpn"], timeout=240)
+                            "--no-install-recommends", "openvpn"],
+                           timeout=int(min(120, max(30.0, budget * 0.6))))
             for p in ("/usr/sbin/openvpn", "/usr/bin/openvpn", "/sbin/openvpn"):
                 if os.path.exists(p):
                     found = p
@@ -2429,22 +2600,38 @@ class VpnBypass(object):
         (keeping the best score) is what makes the pool wide; the order inside
         the pool is then decided by the TCP probe, not by the score.
         """
-        from concurrent.futures import ThreadPoolExecutor
+        from concurrent.futures import ThreadPoolExecutor, as_completed
         urls = self._urls()
         groups = []
-        with ThreadPoolExecutor(max_workers=max(1, min(8, len(urls)))) as pool:
-            for out in pool.map(self._fetch_one, urls):
-                if out:
-                    groups.append(out)
+        # A slow mirror must not hold the whole pool hostage: collect
+        # whatever answered inside the remaining VPN budget.
+        remaining = max(5.0, self.deadline - time.time() - 60)
+        pool = ThreadPoolExecutor(max_workers=max(1, min(8, len(urls))))
+        try:
+            futures = [pool.submit(self._fetch_one, url) for url in urls]
+            try:
+                for fut in as_completed(futures, timeout=remaining):
+                    out = fut.result()
+                    if out:
+                        groups.append(out)
+            except Exception:
+                log("vpn list fetch cut at the time budget ({0}/{1} source(s) in)".format(
+                    len(groups), len(urls)), "WARN")
+        finally:
+            pool.shutdown(wait=False)
         best = {}
         for group in groups:
             for s in group:
                 ip = str(s.get("ip") or "")
                 if not ip:
                     continue
-                cur = best.get(ip)
+                # Same relay over UDP and TCP are different chances to
+                # connect; deduping by ip alone threw the TCP variant
+                # away before it was ever tried.
+                key = (ip, str(s.get("port") or ""), str(s.get("proto") or "").lower())
+                cur = best.get(key)
                 if cur is None or int(s.get("score") or 0) > int(cur.get("score") or 0):
-                    best[ip] = s
+                    best[key] = s
         merged = sorted(best.values(),
                         key=lambda s: (int(s.get("score") or 0), int(s.get("speed") or 0)),
                         reverse=True)
@@ -2553,7 +2740,7 @@ class VpnBypass(object):
         # The config file name carries a marker so teardown can pkill -f it reliably
         cfg_path = os.path.join(self.tmpdir, "songdo-dolby-vpn.ovpn")
         with open(cfg_path, "w", encoding="utf-8") as f:
-            f.write(server["cfg"])
+            f.write(sanitize_ovpn_config(server["cfg"]))
         os.chmod(cfg_path, 0o600)
         self.pidfile = os.path.join(self.tmpdir, "openvpn.pid")
         self.console = os.path.join(self.tmpdir, "openvpn.console.log")
@@ -2566,6 +2753,8 @@ class VpnBypass(object):
                "--dev-type", "tun",
                # keep the default gateway; route only the IPs given with --route
                "--route-nopull",
+               # mirror configs are untrusted: never run their scripts
+               "--script-security", "0",
                # redirect-gateway / dhcp-option pushed by the server break with --route-nopull
                # ('Options error: ... cannot be used in this context ([PUSH-OPTIONS])')
                # and would reject even healthy servers, so ignore them at push time.
@@ -2799,8 +2988,6 @@ def main():
         send_test_message()
         return 0
 
-    telegram_ok = telegram_check()
-
     log("=" * 66)
     log("watch starting: DOLBY auditorium seat monitor")
     log("movie: {0} / branch {1} / auditorium {2}".format(
@@ -2825,6 +3012,7 @@ def main():
     client = MegaboxClient()
     watcher = Watcher(client)
     watcher.load_state()
+    telegram_ok = telegram_check_cached(watcher)
 
     # ---- site access (free VPN fallback only when blocked) ----
     bypass = VpnBypass(watcher, verify=client.verify_access)
@@ -2844,6 +3032,7 @@ def main():
         for attempt in range(3):
             try:
                 watcher.movie_no = client.resolve_movie_no(datetime.now().strftime("%Y%m%d"))
+                watcher.movie_no_saved_at = time.time()
                 break
             except ApiError as e:
                 client.backoff("movie code lookup failed: {0}".format(e))
