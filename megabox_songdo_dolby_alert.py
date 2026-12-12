@@ -111,6 +111,8 @@ CONFIG = {
 
     # ---------- alerts ----------
     "REALERT_MINUTES": 45,        # the same seat is not alerted again inside this window (min)
+    "PENDING_ALERTS_MAX": 10,     # undelivered alerts kept for the next run to retry
+    "PENDING_ALERT_TTL_MIN": 15,  # ... and dropped once they are this old (min)
     "NOTIFY_NEW_DATE": True,      # send one short notice when a new play date opens
     "HEARTBEAT_HOURS": 12,        # quiet proof-of-life message when nothing was sent for this long
     "SEAT_MAP_IMAGE": True,       # draw the seat map and send it with the alert (sendPhoto)
@@ -121,6 +123,7 @@ CONFIG = {
     "LOG_FILE": "",                    # "" = no file logging
     "STATE_FILE": "state.json",        # state carried between runs
     "STATE_KEEP_DAYS": 3,               # drop state entries older than this (days)
+    "HC_PING_URL": "",                 # dead man's switch url; also read from $HC_PING_URL
 
     # ---------- transport ----------
     # A Chrome TLS fingerprint on top of plain requests. curl_cffi is used when it
@@ -152,6 +155,10 @@ ENV_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".env")
 BASE_URL = "https://www.megabox.co.kr"
 API_SCHEDULE = "/on/oh/ohb/SimpleBooking/selectBokdList.do"
 API_SEATMAP = "/on/oh/ohz/PcntSeatChoi/selectSeatList.do"
+
+# Dead man's switch: one GET after a sweep that really finished (see hc_ping).
+# Set HC_PING_URL as a secret/env var; empty (the default) disables it.
+HC_PING_URL = os.environ.get("HC_PING_URL", "").strip()
 
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -358,6 +365,7 @@ class MegaboxClient(object):
         self._last_call = 0.0
         self._warmed = False
         self.cooldown_until = 0.0
+        self.cooldown_is_block = False
         self.fail_count = 0
         self.retry_after = 0.0
         self.ua_index = 0
@@ -601,17 +609,28 @@ class MegaboxClient(object):
     def ok(self):
         return time.time() >= self.cooldown_until
 
-    def backoff(self, why):
+    def backoff(self, why, block=None):
+        """Wait longer after a failure, and remember why.
+
+        ``block`` separates a real block (403/429/challenge, or the server
+        sent Retry-After) from an internal failure such as an unresolved
+        movie code. Only a block is worth carrying into the next run: a
+        failure that was ours must not silence the next sweep.
+        """
         self.fail_count += 1
         wait = min(CONFIG["BACKOFF_MAX_SEC"],
                    CONFIG["BACKOFF_BASE_SEC"] * (2 ** min(self.fail_count - 1, 4)))
         wait += random.uniform(0, 15)
+        server_wait = 0.0
         if self.retry_after:
             # The server told us how long to stay away; respect it, but
             # cap it so one huge Retry-After cannot silence the monitor
             # for longer than the configured maximum backoff.
-            wait = max(wait, min(self.retry_after, float(CONFIG["BACKOFF_MAX_SEC"])))
+            server_wait = min(self.retry_after, float(CONFIG["BACKOFF_MAX_SEC"]))
+            wait = max(wait, server_wait)
             self.retry_after = 0.0
+        if block is None:
+            block = bool(server_wait)
         self.ua_index = 0
         self.slow_calls = 0
         # Keep self.vpn and the http_cache object identity: main() wires
@@ -621,6 +640,7 @@ class MegaboxClient(object):
         if self.http_cache:
             self.http_cache.clear()
         self.cooldown_until = time.time() + wait
+        self.cooldown_is_block = bool(block)
         log("{0} -> retry in {1:.0f}s (consecutive failures {2})".format(why, wait, self.fail_count), "WARN")
 
     def success(self):
@@ -628,6 +648,7 @@ class MegaboxClient(object):
             log("server responses back to normal (backoff cleared)", "INFO")
         self.fail_count = 0
         self.cooldown_until = 0.0
+        self.cooldown_is_block = False
 
     # ---- stage 1: showtimes + remaining seats ----
     def _schedule_payload(self, play_de, movie_no, first=False):
@@ -1118,6 +1139,7 @@ class Watcher(object):
         self.vpn_fail_notified_at = 0.0   # last scan-failure notice sent (epoch)
         self.fail_streak = 0              # consecutive failed sweeps
         self.pending_notice = set()       # new dates not announced yet (no showtime seen)
+        self.pending_alerts = []          # alerts telegram refused, retried next run
         self.stats = {"dates": 0, "showtimes": 0, "found": 0, "sent": 0, "failed": 0,
                       "unknown": 0, "seat_needed": 0, "seat_ok": 0}
 
@@ -1191,19 +1213,30 @@ class Watcher(object):
             self.http_cache = dict((str(k), dict(v or {}))
                                    for k, v in (st.get("http_cache") or {}).items())
             self.pending_notice = set(str(d) for d in (st.get("pending_notice") or []))
+            self.pending_alerts = [x for x in (st.get("pending_alerts") or [])
+                                   if isinstance(x, dict) and x.get("text")]
+            if self.pending_alerts:
+                log("undelivered alerts restored: {0}".format(len(self.prune_pending_alerts())))
             self.seat_fail = dict((str(k), int(v))
                                   for k, v in (st.get("seat_fail") or {}).items())
             self.telegram_checked_at = float(st.get("telegram_checked_at") or 0)
             self.telegram_ok = bool(st.get("telegram_ok"))
             # Backoff survives --once runs: a Retry-After / block cooldown
             # must still be honoured by the next scheduled run instead of
-            # hammering the site again five minutes later.
+            # hammering the site again five minutes later. Only a cooldown a
+            # block caused is carried: one left by an internal failure (an
+            # unresolved movie code, a parser error) says nothing about the
+            # site and would just keep the next sweep from ever running.
             cooldown = float(st.get("cooldown_until") or 0)
-            if cooldown > time.time() and self.c is not None:
+            cooldown_is_block = bool(st.get("cooldown_is_block"))
+            if cooldown > time.time() and cooldown_is_block and self.c is not None:
                 self.c.cooldown_until = cooldown
+                self.c.cooldown_is_block = True
                 self.c.fail_count = int(st.get("client_fail_count") or 0)
-                log("backoff restored: {0:.0f}s of cooldown left".format(
+                log("block cooldown restored: {0:.0f}s left".format(
                     cooldown - time.time()), "WARN")
+            elif cooldown > time.time():
+                log("stale cooldown dropped (no block behind it); sweeping", "WARN")
             mv = str(st.get("movie_no") or "").strip()
             self.movie_no_saved_at = float(st.get("movie_no_saved_at") or 0)
             try:
@@ -1383,10 +1416,12 @@ class Watcher(object):
             "vpn_preferred_ip": self.vpn_preferred_ip,
             "http_cache": self.http_cache,
             "pending_notice": sorted(self.pending_notice),
+            "pending_alerts": self.prune_pending_alerts(),
             "seat_fail": self.seat_fail,
             "telegram_checked_at": self.telegram_checked_at,
             "telegram_ok": self.telegram_ok,
             "cooldown_until": float(getattr(self.c, "cooldown_until", 0) or 0),
+            "cooldown_is_block": bool(getattr(self.c, "cooldown_is_block", False)),
             "client_fail_count": int(getattr(self.c, "fail_count", 0) or 0),
             "movie_no_saved_at": self.movie_no_saved_at or time.time(),
             "movie_keyword": CONFIG.get("MOVIE_KEYWORD"),
@@ -1458,6 +1493,51 @@ class Watcher(object):
 
     def mark_notice(self):
         self.last_notice_at = time.time()
+
+    # ---------- alerts telegram would not take ----------
+    def prune_pending_alerts(self):
+        """Drop expired/invalid entries and keep only the newest few."""
+        now = time.time()
+        try:
+            cap = max(1, int(CONFIG.get("PENDING_ALERTS_MAX") or 10))
+        except (TypeError, ValueError):
+            cap = 10
+        keep = []
+        for it in self.pending_alerts:
+            if not isinstance(it, dict) or not it.get("text"):
+                continue
+            try:
+                expires_at = float(it.get("expires_at") or 0)
+            except (TypeError, ValueError):
+                expires_at = 0
+            if expires_at and expires_at <= now:
+                continue
+            keep.append(it)
+        self.pending_alerts = keep[-cap:]
+        return self.pending_alerts
+
+    def queue_pending_alert(self, entry):
+        """Park an alert telegram refused, for the next run to deliver.
+
+        The text is kept as it was built (it carries the observation time)
+        and the seat map is kept as the minimal seat data needed to draw it
+        again, so the entry stays small in state.json.
+        """
+        try:
+            ttl = float(CONFIG.get("PENDING_ALERT_TTL_MIN") or 15) * 60
+        except (TypeError, ValueError):
+            ttl = 15 * 60
+        now = time.time()
+        item = dict(entry)
+        item["created_at"] = now
+        item["expires_at"] = now + ttl
+        # The same alert failing twice must not stack up: keep the newest copy.
+        self.pending_alerts = [x for x in self.pending_alerts
+                               if x.get("text") != item.get("text")]
+        self.pending_alerts.append(item)
+        self.prune_pending_alerts()
+        log("alert parked for the next run: {0}".format(item.get("label") or ""), "WARN")
+        return item
 
     def recently_alerted(self, schdl_no, seat, minutes=None):
         """True when this seat was already alerted inside the cooldown window.
@@ -1655,7 +1735,8 @@ class Watcher(object):
         return found
 
     # ---------- alerts ----------
-    def build_message(self, meta, targets, new_seats, seat_index=None):
+    def build_message(self, meta, targets, new_seats, seat_index=None,
+                      prev_rest=None, observed_at=None):
         s_class, prio, normal = [], [], []
         for r, n in targets:
             name = "{0}{1}".format(r, n)
@@ -1710,6 +1791,7 @@ class Watcher(object):
         lines.append("🎬 {0} · {1}".format(meta.get("movieNm"), meta.get("theabExpoNm")))
         lines.append("💺 잔여 {0}석 / 전체 {1}석".format(
             meta.get("restSeatCnt"), meta.get("totSeatCnt")))
+        lines.append(self.rest_change_line(rest, prev_rest, observed_at))
         lines.append("")
         lines.append("⭐ F~K열 10~16번")
         if s_class:
@@ -1736,6 +1818,28 @@ class Watcher(object):
             lines.append("✅ H~J열 11~14번(정중앙)이 포함돼 있어요. 지금 바로 잡으세요!")
         return "\n".join(lines)
 
+    @staticmethod
+    def rest_change_line(rest, prev_rest, observed_at=None):
+        """One line: when the seat count was observed, and how it moved.
+
+        The first look at a showtime has nothing to compare with, so it
+        states the current count alone.
+        """
+        stamp = (observed_at or datetime.now()).strftime("%H:%M")
+        try:
+            cur = int(rest)
+        except (TypeError, ValueError):
+            return "🕒 {0} 기준".format(stamp)
+        try:
+            was = int(prev_rest)
+        except (TypeError, ValueError):
+            was = None
+        if was is None:
+            return "🕒 {0} 기준 · 잔여 {1}석".format(stamp, cur)
+        if was == cur:
+            return "🕒 {0} 기준 · 잔여 {1}석 (변동 없음)".format(stamp, cur)
+        return "🕒 {0} 기준 · 잔여 {1}석 → {2}석".format(stamp, was, cur)
+
     def alert(self, meta, targets, new_seats, before=None, seats=None,
               prev_rest_before=None):
         seat_index = {}
@@ -1744,7 +1848,8 @@ class Watcher(object):
                 seat_index[(str(x.get("rowNm") or "").strip().upper(), int(x.get("seatNo")))] = x
             except (TypeError, ValueError):
                 continue
-        text = self.build_message(meta, targets, new_seats, seat_index=seat_index or None)
+        text = self.build_message(meta, targets, new_seats, seat_index=seat_index or None,
+                                  prev_rest=prev_rest_before)
         photo = None
         if CONFIG.get("SEAT_MAP_IMAGE", True) and seats:
             photo = render_seat_map(
@@ -1774,6 +1879,23 @@ class Watcher(object):
                 self.prev_rest[schdl_no] = prev_rest_before
             log("alert failed (retrying on the next sweep): {0} {1} -> {2}".format(
                 fmt_de(meta.get("playDe")), fmt_hhmm(meta.get("playStartTime")), seat_text))
+            # Also park it in state.json: the next sweep may never see this
+            # seat count again (the seat gets held), and an alert telegram
+            # refused must not be lost with this run.
+            self.queue_pending_alert({
+                "text": text,
+                "photo": bool(photo),
+                "schdl_no": schdl_no,
+                "seat_names": [[r, n] for r, n in targets],
+                "label": "{0} {1} -> {2}".format(
+                    fmt_de(meta.get("playDe")), fmt_hhmm(meta.get("playStartTime")), seat_text),
+                "meta": dict((k, meta.get(k)) for k in (
+                    "playSchdlNo", "playDe", "playStartTime", "playEndTime",
+                    "movieNm", "theabExpoNm", "restSeatCnt", "totSeatCnt")),
+                "seats": [dict((k, x.get(k)) for k in ("rowNm", "seatNo", "seatStatCd"))
+                          for x in (seats or [])],
+            })
+            self.save_state()
         result = deliver_alert(text, schdl_no=schdl_no, before=before, photo=photo,
                                on_sent=_sent, on_fail=_failed,
                                alerted_at_before=alerted_at_before)
@@ -2975,6 +3097,67 @@ def flush_deferred_alerts(watcher=None):
     return sent, failed
 
 
+def retry_pending_alerts(watcher):
+    """Send the alerts a previous run could not deliver.
+
+    Runs before the VPN comes up, while telegram is reachable over the
+    plain route. A send that works drops the entry and marks its seats as
+    alerted, so the sweep does not repeat the same message seconds later;
+    one that fails again stays queued until it expires.
+    """
+    kept = watcher.prune_pending_alerts()
+    if not kept:
+        return 0, 0
+    log("retrying {0} undelivered alert(s) from the last run".format(len(kept)))
+    sent = failed = 0
+    remaining = []
+    for it in kept:
+        photo = None
+        if it.get("photo"):
+            seats = it.get("seats") or []
+            if seats and CONFIG.get("SEAT_MAP_IMAGE", True):
+                photo = render_seat_map(
+                    seats, it.get("meta") or {},
+                    watcher.s_rows, watcher.s_seat_lo, watcher.s_seat_hi,
+                    watcher.target_rows, watcher.target_seat_lo, watcher.target_seat_hi)
+        ok = telegram_send_photo(it["text"], photo) if photo else telegram_send(it["text"])
+        if ok:
+            sent += 1
+            watcher.mark_notice()
+            seats = [(r, n) for r, n in (it.get("seat_names") or [])]
+            if it.get("schdl_no") and seats:
+                watcher.mark_alerted_at(str(it["schdl_no"]), seats)
+            log("undelivered alert sent: {0}".format(it.get("label") or ""))
+        else:
+            failed += 1
+            remaining.append(it)
+        time.sleep(0.5)
+    watcher.pending_alerts = remaining
+    watcher.save_state()
+    log("undelivered alerts: {0} sent / {1} still queued".format(sent, failed))
+    return sent, failed
+
+
+def hc_ping():
+    """One GET to the healthcheck url after a sweep that really finished.
+
+    A dead man's switch: an external service expects this ping and warns
+    when it stops coming. It must never touch the sweep's outcome, so every
+    failure is only logged. By the time this runs the tunnel is down, so the
+    request goes out over the plain route.
+    """
+    url = HC_PING_URL or str(CONFIG.get("HC_PING_URL") or "").strip()
+    if not url:
+        return False
+    try:
+        r = requests.get(url, timeout=5)
+        log("healthcheck ping: HTTP {0}".format(getattr(r, "status_code", "?")))
+        return 200 <= int(getattr(r, "status_code", 0)) < 400
+    except Exception as e:
+        log("healthcheck ping failed (ignored): {0}".format(e), "WARN")
+        return False
+
+
 # ======================================================================
 # 7) main
 # ======================================================================
@@ -3038,6 +3221,11 @@ def main():
     watcher = Watcher(client)
     watcher.load_state()
     telegram_ok = telegram_check_cached(watcher)
+    # ---- alerts the last run could not deliver (before the VPN goes up) ----
+    if telegram_ok and watcher.pending_alerts:
+        retry_pending_alerts(watcher)
+
+    sweep_ok = False
 
     # ---- site access (free VPN fallback only when blocked) ----
     bypass = VpnBypass(watcher, verify=client.verify_access)
@@ -3060,7 +3248,8 @@ def main():
                 watcher.movie_no_saved_at = time.time()
                 break
             except ApiError as e:
-                client.backoff("movie code lookup failed: {0}".format(e))
+                client.backoff("movie code lookup failed: {0}".format(e),
+                               block=isinstance(e, Blocked))
                 time.sleep(4)
         else:
             log("could not resolve the movie code. Check the network/settings.", "ERROR")
@@ -3085,7 +3274,7 @@ def main():
                     did_work = watcher.cycle(is_first_sweep=first_sweep)
                     first_sweep = False
                 except ApiError as e:
-                    client.backoff(str(e))
+                    client.backoff(str(e), block=isinstance(e, Blocked))
                 except requests.RequestException as e:
                     client.backoff("network error: {0}".format(e))
                 except Exception as e:
@@ -3111,6 +3300,7 @@ def main():
                         watcher.note_scan_failure("점검이 한 날짜도 끝내지 못했습니다")
                         return 2
                     watcher.note_scan_success()
+                    sweep_ok = True
                     log("--once: swept once, exiting")
                     return 0
 
@@ -3128,6 +3318,9 @@ def main():
         bypass.teardown()
         flush_deferred_alerts(watcher)
         watcher.save_state()
+        # 3) the dead man's switch, plain route, never affects the exit code
+        if sweep_ok:
+            hc_ping()
 
 
 if __name__ == "__main__":
