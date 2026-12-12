@@ -364,7 +364,7 @@ class MegaboxClient(object):
         self.slow_calls = 0
         self.vpn = None
         self.http_cache = {}      # request key -> {"etag": ..., "last_modified": ...}
-        self._schedule_cache = {}  # (play_de, movie_no, first) -> (epoch, result)
+        self._schedule_cache = {}  # (play_de, movie_no, first) -> (epoch, raw answer)
 
     def _default_headers(self):
         """Headers matching the transport actually in use.
@@ -650,20 +650,35 @@ class MegaboxClient(object):
             "first": "Y" if first else "N",
         }
 
-    def schedule(self, play_de, movie_no, first=False):
-        # verify_access, resolve_movie_no and refresh_dates ask the same
-        # question back to back inside one run. Reusing an identical
-        # answer for a few seconds removes those duplicate calls without
-        # changing what a sweep sees (seat counts are seconds old at
-        # most, and any session/IP change clears the cache).
+    def _schedule_data(self, play_de, movie_no, first=False):
+        """Raw schedule answer, reused for SCHEDULE_CACHE_SEC inside one run.
+
+        verify_access, resolve_movie_no, refresh_dates and a sweep ask the
+        same question back to back inside one run, so an identical answer
+        is reused for a few seconds instead of paid again (seat counts are
+        seconds old at most, and any session/IP change clears the cache).
+        The whole answer is cached, never a parsed slice: a first=Y call
+        fills the branch movie list (movieList) and the open dates but no
+        movieFormList, and resolve_movie_no has to see movieList.
+        """
         key = (str(play_de), str(movie_no or ""), bool(first))
         ttl = float(CONFIG.get("SCHEDULE_CACHE_SEC") or 0)
         if ttl > 0:
             hit = self._schedule_cache.get(key)
             if hit and (time.time() - hit[0]) < ttl:
-                forms, open_dates, server_time = hit[1]
-                return list(forms), list(open_dates), dict(server_time)
+                return hit[1]
         data = self._post(API_SCHEDULE, self._schedule_payload(play_de, movie_no, first))
+        if not isinstance(data, dict):
+            # Not the object this api returns: an api/parser change, not an
+            # empty schedule. Never cache or parse it as "no showtimes".
+            raise ApiError("schedule payload changed (not a json object)")
+        if ttl > 0:
+            self._schedule_cache[key] = (time.time(), data)
+        return data
+
+    def schedule(self, play_de, movie_no, first=False):
+        """(showtimes, open dates, server clock map) of one date."""
+        data = self._schedule_data(play_de, movie_no, first)
         forms = data.get("movieFormList")
         if not first and forms is None:
             # The answer came back without the expected list: an api/parser change,
@@ -672,10 +687,7 @@ class MegaboxClient(object):
         open_dates = [x.get("playDe") for x in (data.get("movieFormDeList") or [])
                       if x.get("formAt") == "Y" and x.get("playDe")]
         server_time = data.get("crtPlayTimeMap") or {}
-        result = ((forms or []), open_dates, server_time)
-        if ttl > 0:
-            self._schedule_cache[key] = (time.time(), result)
-        return list(result[0]), list(result[1]), dict(result[2])
+        return list(forms or []), list(open_dates), dict(server_time)
 
     def dolby_schedule(self, play_de, first=False):
         """Schedule of the Dolby auditorium(s) alone: no movie filter needed."""
@@ -745,12 +757,19 @@ class MegaboxClient(object):
             return str(CONFIG["MOVIE_NO"])
         keyword = CONFIG["MOVIE_KEYWORD"]
 
-        # 1) the movie list of the branch for today (as before). Via
-        # schedule() so the identical verify_access answer is reused
-        # instead of asking the server the same thing twice.
+        # 1) the movie list of the branch for today (as before). The raw
+        #    answer is read, not schedule()'s parsed tuple: with first=Y the
+        #    server fills the branch movie list as movieList and returns no
+        #    movieFormList, so the parsed form of that answer is always
+        #    empty. It is the same request verify_access has just made, so
+        #    the schedule cache hands it over rather than paying a second
+        #    call.
+        open_dates = []
         try:
-            forms, _, _ = self.schedule(play_de, "", first=True)
-            no = self._find_movie_no({"movieFormList": forms}, keyword)
+            data = self._schedule_data(play_de, "", first=True)
+            open_dates = [str(x.get("playDe")) for x in (data.get("movieFormDeList") or [])
+                          if x.get("formAt") == "Y" and x.get("playDe")]
+            no = self._find_movie_no(data, keyword)
             if no:
                 return no
         except ApiError as e:
@@ -758,11 +777,17 @@ class MegaboxClient(object):
 
         # 2) the Dolby auditorium schedule of the branch, movie filter off:
         #    still lists our movie's showtimes (and their movieNo) when the
-        #    movie list above does not carry it any more.
-        for offset in (0, 1, 2, 3):
-            de = (datetime.now() + timedelta(days=offset)).strftime("%Y%m%d")
+        #    movie list above does not carry it any more. The dates the
+        #    server just reported as bookable go first: a movie that plays
+        #    only after the next few days is found there and nowhere else.
+        candidates = []
+        for de in open_dates + [(datetime.now() + timedelta(days=d)).strftime("%Y%m%d")
+                                for d in (0, 1, 2, 3)]:
+            if de and de not in candidates:
+                candidates.append(de)
+        for de in candidates[:6]:
             try:
-                items, _, _ = self.dolby_schedule(de, first=(offset == 0))
+                items, _, _ = self.schedule(de, "", first=False)
             except ApiError as e:
                 log("Dolby calendar read failed ({0}): {1}".format(fmt_de(de), e), "WARN")
                 continue
