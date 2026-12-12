@@ -1222,14 +1222,17 @@ def deliver_alert(text, schdl_no="", before=None, photo=None,
 # it collects commands first, so this pass sees only what nobody claimed;
 # it answers the few commands below and confirms the rest unread.
 
-# Commands answered here: /mode, /status (or the Korean name of the mode)
-# -> mode line, /help -> help. Nothing else is answered.
+# Commands answered here: /mode, /status, /ping (or the Korean name of the
+# mode) -> mode line, /help -> help. Nothing else is answered.
 TELEGRAM_COMMAND_REPLIES = {
     "/mode": "status",
     "mode": "status",
     "현재모드": "status",
     "/status": "status",
     "status": "status",
+    "/ping": "status",
+    "ping": "status",
+    "핑": "status",
     "/help": "help",
     "help": "help",
     "/start": "help",
