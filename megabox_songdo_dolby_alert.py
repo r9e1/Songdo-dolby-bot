@@ -28,6 +28,7 @@ GitHub Actions notes
 import argparse
 import base64
 import csv
+import hashlib
 import html
 import io
 import json
@@ -121,6 +122,38 @@ CONFIG = {
     "FAIL_ALERT_COOLDOWN_HOURS": 6,   # do not repeat that self-alert inside this window
     "SCHEMA_CANARY_ENABLED": True,    # warn when the api answer shape drifts
     "SCHEMA_ALERT_COOLDOWN_HOURS": 6, # one drift alert per signature in this window
+
+    # ---------- urgent ack alert (S-class seats only, off by default) ----------
+    # When enabled, a newly appeared S-class seat also opens an urgent
+    # episode: a short telegram message with an ACK button (or reply
+    # "/ack <id>", or "/ack" for all) repeats until it is acknowledged,
+    # the send cap is hit, or it expires - whichever comes first. The
+    # normal seat alert above is unchanged and always goes out first.
+    # Repeats are serviced at the start of a run (after the ack pass) and
+    # after the deferred-alert flush, so the effective repeat cadence in
+    # --once mode is the scheduler cadence, not this interval alone.
+    "URGENT_ACK_ENABLED": False,      # master switch; False = feature fully off
+    "URGENT_ACK_REPEAT_MINUTES": 5,   # minimum gap between urgent repeats (min)
+    "URGENT_ACK_MAX_SENDS": 6,        # total urgent sends per episode, first included
+    "URGENT_ACK_TTL_MINUTES": 60,     # episode expiry; also capped at showtime start
+    # Optional external urgent channels. Names only: values come from env
+    # vars / Actions Secrets, never from this file. Both default to off.
+    # Pushover emergency priority (2) repeats on the device until the user
+    # acknowledges it in the Pushover app, so it is sent once per episode
+    # (retried on later repeats only if that first send failed) and its
+    # receipt is polled so an in-app ack also stops the telegram repeats.
+    "PUSHOVER_ENABLED": False,
+    "PUSHOVER_APP_TOKEN": "",         # env / secret only
+    "PUSHOVER_USER_KEY": "",          # env / secret only
+    "PUSHOVER_PRIORITY": 2,           # 2 = emergency (ack required), 1 = high
+    "PUSHOVER_RETRY_SEC": 60,         # emergency repeat gap on device (>= 30)
+    "PUSHOVER_EXPIRE_SEC": 1800,      # emergency repeat window on device (<= 10800)
+    # ntfy has no native ack, so it is re-sent on every urgent repeat and
+    # stops on the same telegram ack / cap / expiry as the telegram repeats.
+    "NTFY_ENABLED": False,
+    "NTFY_SERVER": "https://ntfy.sh",
+    "NTFY_TOPIC": "",                 # env / secret only (the topic is the secret)
+    "NTFY_TOKEN": "",                 # optional bearer token, env / secret only
 
     # ---------- misc ----------
     "LOG_FILE": "",                    # "" = no file logging
@@ -1123,7 +1156,7 @@ def telegram_check():
         return False
 
 
-def telegram_send(text):
+def telegram_send(text, reply_markup=None):
     token = CONFIG.get("TELEGRAM_BOT_TOKEN", "").strip()
     chat_id = str(CONFIG.get("TELEGRAM_CHAT_ID", "")).strip()
     if not token or not chat_id:
@@ -1137,6 +1170,8 @@ def telegram_send(text):
         "text": text,
         "disable_web_page_preview": True,
     }
+    if reply_markup:
+        payload["reply_markup"] = json.dumps(reply_markup)
     for attempt in (1, 2):
         try:
             r = requests.post(url, data=payload, timeout=15)
@@ -1348,6 +1383,154 @@ def deliver_alert(text, schdl_no="", before=None, photo=None,
 
 
 # ----------------------------------------------------------------------
+# urgent ack alert channels (S-class seats only; see CONFIG URGENT_ACK_*)
+# ----------------------------------------------------------------------
+# Episode state lives on the Watcher (persisted in state.json); the
+# functions here only deliver one urgent message on one channel. Nothing
+# here runs while the VPN tunnel is up: secrets for telegram / Pushover /
+# ntfy must only ever travel over the normal route, the same rule the
+# deferred telegram queue already follows. Exception text is never logged
+# for these channels, because a requests error can embed the request URL
+# (and with it a token or topic); only the exception type is logged.
+
+def urgent_ack_enabled():
+    return bool(CONFIG.get("URGENT_ACK_ENABLED"))
+
+
+def _urgent_int(key, default, lo, hi):
+    try:
+        return max(lo, min(hi, int(CONFIG.get(key))))
+    except (TypeError, ValueError):
+        return default
+
+
+def urgent_text(entry):
+    return ("[URGENT] S-class seat open: {0}\n"
+            "Reply /ack {1} (or tap ACK) to stop repeats. "
+            "Send {2}/{3}.").format(
+        entry.get("label") or entry.get("schdl_no") or "",
+        entry.get("id") or "",
+        int(entry.get("send_count") or 0) + 1,
+        _urgent_int("URGENT_ACK_MAX_SENDS", 6, 1, 20))
+
+
+def telegram_send_urgent(entry):
+    """One urgent telegram message with an ACK inline button."""
+    if TELEGRAM_DEFERRED["active"]:
+        return False
+    if not str(CONFIG.get("TELEGRAM_BOT_TOKEN") or "").strip() \
+            or not str(CONFIG.get("TELEGRAM_CHAT_ID") or "").strip():
+        return False    # no telegram configured; other channels may still work
+    markup = {"inline_keyboard": [[
+        {"text": "ACK", "callback_data": "ack:" + str(entry.get("id") or "")}]]}
+    return telegram_send(urgent_text(entry), reply_markup=markup)
+
+
+def pushover_send_urgent(entry):
+    """One Pushover message; returns the emergency receipt or "".
+
+    Emergency priority (2) is acknowledged inside the Pushover app and
+    repeats on the device by itself, so the caller sends this once per
+    episode and later polls the receipt (pushover_receipt_acked).
+    """
+    if TELEGRAM_DEFERRED["active"] or not CONFIG.get("PUSHOVER_ENABLED"):
+        return ""
+    app_token = str(CONFIG.get("PUSHOVER_APP_TOKEN") or "").strip()
+    user_key = str(CONFIG.get("PUSHOVER_USER_KEY") or "").strip()
+    if not app_token or not user_key:
+        log("pushover enabled but PUSHOVER_APP_TOKEN / PUSHOVER_USER_KEY "
+            "are empty -> urgent channel skipped", "WARN")
+        return ""
+    priority = _urgent_int("PUSHOVER_PRIORITY", 2, -2, 2)
+    data = {
+        "token": app_token,
+        "user": user_key,
+        "title": "S-class seat open",
+        "message": urgent_text(entry),
+        "priority": priority,
+    }
+    if priority == 2:
+        retry = _urgent_int("PUSHOVER_RETRY_SEC", 60, 30, 10800)
+        expire = _urgent_int("PUSHOVER_EXPIRE_SEC", 1800, retry, 10800)
+        # Never nag past the episode expiry the telegram repeats honour.
+        left = int(float(entry.get("expires_at") or 0) - time.time())
+        if left > 0:
+            expire = max(retry, min(expire, left))
+        data["retry"] = retry
+        data["expire"] = expire
+    try:
+        r = requests.post("https://api.pushover.net/1/messages.json",
+                          data=data, timeout=15)
+        body = r.json()
+        if body.get("status") == 1:
+            return str(body.get("receipt") or "") or "sent"
+        log("pushover urgent send refused: HTTP {0}".format(r.status_code), "WARN")
+    except Exception as e:
+        log("pushover urgent send failed: {0}".format(type(e).__name__), "WARN")
+    return ""
+
+
+def pushover_receipt_acked(receipt):
+    """True when the Pushover emergency message was acked in the app."""
+    receipt = str(receipt or "").strip()
+    app_token = str(CONFIG.get("PUSHOVER_APP_TOKEN") or "").strip()
+    if not receipt or receipt == "sent" or not app_token \
+            or TELEGRAM_DEFERRED["active"]:
+        return False
+    try:
+        r = requests.get(
+            "https://api.pushover.net/1/receipts/{0}.json".format(receipt),
+            params={"token": app_token}, timeout=15)
+        body = r.json()
+        return body.get("status") == 1 and int(body.get("acknowledged") or 0) == 1
+    except Exception as e:
+        log("pushover receipt check failed: {0}".format(type(e).__name__), "WARN")
+        return False
+
+
+def ntfy_send_urgent(entry):
+    """One ntfy message at urgent priority (no native ack; see CONFIG)."""
+    if TELEGRAM_DEFERRED["active"] or not CONFIG.get("NTFY_ENABLED"):
+        return False
+    topic = str(CONFIG.get("NTFY_TOPIC") or "").strip().strip("/")
+    if not topic:
+        log("ntfy enabled but NTFY_TOPIC is empty -> urgent channel skipped",
+            "WARN")
+        return False
+    server = str(CONFIG.get("NTFY_SERVER") or "https://ntfy.sh").strip().rstrip("/")
+    headers = {"Title": "S-class seat open", "Priority": "urgent",
+               "Tags": "rotating_light"}
+    token = str(CONFIG.get("NTFY_TOKEN") or "").strip()
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    try:
+        r = requests.post("{0}/{1}".format(server, topic),
+                          data=urgent_text(entry).encode("utf-8"),
+                          headers=headers, timeout=15)
+        if 200 <= int(r.status_code) < 300:
+            return True
+        log("ntfy urgent send refused: HTTP {0}".format(r.status_code), "WARN")
+    except Exception as e:
+        log("ntfy urgent send failed: {0}".format(type(e).__name__), "WARN")
+    return False
+
+
+def _telegram_answer_callback(callback_id, text):
+    """answerCallbackQuery so the ACK button stops spinning. Best effort."""
+    token = str(CONFIG.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    if not token or not callback_id:
+        return False
+    try:
+        r = requests.post(
+            "https://api.telegram.org/bot{0}/answerCallbackQuery".format(token),
+            data={"callback_query_id": callback_id, "text": text}, timeout=15)
+        return bool(r.json().get("ok"))
+    except Exception as e:
+        log("telegram callback answer failed: {0}".format(type(e).__name__), "WARN")
+        return False
+
+
+# ----------------------------------------------------------------------
 # read-only commands while only this cloud copy is running (normal mode)
 # ----------------------------------------------------------------------
 # The home PC is off and the cloud sweep runs every few minutes, so a single
@@ -1360,7 +1543,9 @@ def deliver_alert(text, schdl_no="", before=None, photo=None,
 # it answers the few commands below and confirms the rest unread.
 
 # Commands answered here: /mode, /status, /ping (or the Korean name of the
-# mode) -> mode line, /help -> help. Nothing else is answered.
+# mode) -> mode line, /help -> help, /ack [id] -> stop urgent repeats.
+# The ACK inline button on an urgent message arrives as a callback_query
+# and is handled the same way. Nothing else is answered.
 TELEGRAM_COMMAND_REPLIES = {
     "/mode": "status",
     "mode": "status",
@@ -1394,7 +1579,7 @@ def telegram_command_word(text):
 
 
 def answer_telegram_commands(watcher):
-    """One getUpdates pass: reply to the mode / help commands.
+    """One getUpdates pass: reply to the mode / help / ack commands.
 
     Returns the number of replies sent. Every failure is logged and
     swallowed: a command pass must never change the sweep, the VPN setup
@@ -1412,7 +1597,7 @@ def answer_telegram_commands(watcher):
         r = requests.get(
             "https://api.telegram.org/bot{0}/getUpdates".format(token),
             params={"offset": offset, "timeout": 0, "limit": 20,
-                    "allowed_updates": json.dumps(["message"])},
+                    "allowed_updates": json.dumps(["message", "callback_query"])},
             timeout=15)
         body = r.json()
         if not body.get("ok"):
@@ -1433,9 +1618,30 @@ def answer_telegram_commands(watcher):
         sent = 0
         fresh_after = time.time() - TELEGRAM_COMMAND_MAX_AGE_SEC
         for update in updates:
-            if sent >= TELEGRAM_COMMAND_MAX_REPLIES:
-                break
             try:
+                # ACK button tap. Processed even past the reply cap: an ack
+                # must never be dropped because status replies filled it.
+                callback = update.get("callback_query") or {}
+                if callback:
+                    msg = callback.get("message") or {}
+                    chat = msg.get("chat") or {}
+                    if str(chat.get("id") or "") != chat_id:
+                        continue    # not this chat: read and dropped
+                    data = str(callback.get("data") or "")
+                    if not data.startswith("ack:"):
+                        continue
+                    # No message-age check here: the tap itself is fresh,
+                    # and the episode expiry already bounds stale buttons.
+                    acked = watcher.ack_urgent_alerts(data[4:].strip() or None)
+                    _telegram_answer_callback(
+                        callback.get("id"),
+                        "Acknowledged." if acked else "No active urgent alert.")
+                    if acked and sent < TELEGRAM_COMMAND_MAX_REPLIES \
+                            and telegram_send(
+                                "Urgent alert acknowledged ({0}); repeats stopped."
+                                .format(acked)):
+                        sent += 1
+                    continue
                 msg = update.get("message") or {}
                 chat = msg.get("chat") or {}
                 if str(chat.get("id") or "") != chat_id:
@@ -1444,12 +1650,26 @@ def answer_telegram_commands(watcher):
                     log("telegram commands: an old command is not answered", "DEBUG")
                     continue
                 word = telegram_command_word(msg.get("text"))
+                if word in ("/ack", "ack"):
+                    parts = str(msg.get("text") or "").strip().split()
+                    acked = watcher.ack_urgent_alerts(
+                        parts[1].strip() if len(parts) > 1 else None)
+                    if sent < TELEGRAM_COMMAND_MAX_REPLIES and telegram_send(
+                            "Urgent alert acknowledged ({0}); repeats stopped."
+                            .format(acked) if acked
+                            else "No active urgent alert to acknowledge."):
+                        sent += 1
+                    continue
+                if sent >= TELEGRAM_COMMAND_MAX_REPLIES:
+                    continue
                 kind = TELEGRAM_COMMAND_REPLIES.get(word)
                 if not kind:
                     log("telegram commands: '{0}' is not answered in normal mode".format(word),
                         "DEBUG")
                     continue
                 text = TELEGRAM_MODE_TEXT if kind == "status" else TELEGRAM_HELP_TEXT
+                if kind == "help" and urgent_ack_enabled():
+                    text += "\n/ack [id] - stop urgent S-class repeats"
                 if telegram_send(text):
                     sent += 1
             except Exception as e:
@@ -1489,6 +1709,7 @@ class Watcher(object):
         self.fail_streak = 0              # consecutive failed sweeps
         self.pending_notice = set()       # new dates not announced yet (no showtime seen)
         self.pending_alerts = []          # alerts telegram refused, retried next run
+        self.urgent_alerts = []           # S-class urgent ack episodes (state.json)
         self.stats = {"dates": 0, "showtimes": 0, "found": 0, "sent": 0, "failed": 0,
                       "unknown": 0, "seat_needed": 0, "seat_ok": 0}
 
@@ -1569,6 +1790,13 @@ class Watcher(object):
             self.pending_notice = set(str(d) for d in (st.get("pending_notice") or []))
             self.pending_alerts = [x for x in (st.get("pending_alerts") or [])
                                    if isinstance(x, dict) and x.get("text")]
+            self.urgent_alerts = [x for x in (st.get("urgent_alerts") or [])
+                                  if isinstance(x, dict) and x.get("id")
+                                  and x.get("schdl_no")]
+            if self.urgent_alerts:
+                log("urgent ack episodes restored: {0} active".format(
+                    len([x for x in self.prune_urgent_alerts()
+                         if not x.get("acked_at")])))
             if self.pending_alerts:
                 log("undelivered alerts restored: {0}".format(len(self.prune_pending_alerts())))
             self.seat_fail = dict((str(k), int(v))
@@ -1802,6 +2030,7 @@ class Watcher(object):
             "http_cache": self.http_cache,
             "pending_notice": sorted(self.pending_notice),
             "pending_alerts": self.prune_pending_alerts(),
+            "urgent_alerts": self.prune_urgent_alerts(),
             "seat_fail": self.seat_fail,
             "telegram_checked_at": self.telegram_checked_at,
             "telegram_ok": self.telegram_ok,
@@ -1947,6 +2176,184 @@ class Watcher(object):
         now = time.time()
         for r, n in targets:
             self.alerted_at["{0}|{1}{2}".format(schdl_no, r, n)] = now
+
+    # ---------- urgent ack alert (S-class seats only) ----------
+    def prune_urgent_alerts(self, now=None):
+        """Drop expired episodes; keep acked/exhausted ones as tombstones.
+
+        A tombstone stops the same seats opening a fresh episode inside
+        the TTL after the user already acknowledged (or the cap ran out).
+        """
+        now = time.time() if now is None else now
+        keep = []
+        for it in self.urgent_alerts:
+            if not isinstance(it, dict) or not it.get("id"):
+                continue
+            try:
+                expires_at = float(it.get("expires_at") or 0)
+            except (TypeError, ValueError):
+                expires_at = 0
+            if expires_at and expires_at <= now:
+                continue
+            keep.append(it)
+        self.urgent_alerts = keep[-10:]
+        return self.urgent_alerts
+
+    def has_active_urgent(self, now=None):
+        now = time.time() if now is None else now
+        cap = _urgent_int("URGENT_ACK_MAX_SENDS", 6, 1, 20)
+        return any(not it.get("acked_at")
+                   and int(it.get("send_count") or 0) < cap
+                   and float(it.get("expires_at") or 0) > now
+                   for it in self.urgent_alerts)
+
+    def start_urgent_alert(self, meta, s_seats, now=None):
+        """Open (and first-send) an urgent episode for new S-class seats.
+
+        Called only after the normal seat alert was really delivered, so
+        the urgent channel never announces a seat the main alert lost.
+        Returns the episode dict, or None when disabled / duplicate /
+        already too close to showtime.
+        """
+        if not urgent_ack_enabled() or not s_seats:
+            return None
+        now = time.time() if now is None else now
+        schdl_no = str((meta or {}).get("playSchdlNo") or "")
+        seats = sorted("{0}{1}".format(r, n) for r, n in s_seats)
+        self.prune_urgent_alerts(now)
+        for it in self.urgent_alerts:
+            if str(it.get("schdl_no")) == schdl_no \
+                    and sorted(it.get("seats") or []) == seats:
+                log("urgent episode already open/acked for {0} {1}; not repeated"
+                    .format(schdl_no, ",".join(seats)), "DEBUG")
+                return None
+        ttl = _urgent_int("URGENT_ACK_TTL_MINUTES", 60, 5, 720) * 60
+        expires_at = now + ttl
+        starts = self.starts_at(meta or {})
+        if starts is not None:
+            try:
+                close_min = float(CONFIG.get("BOOKING_CLOSE_MINUTES") or 0)
+            except (TypeError, ValueError):
+                close_min = 0
+            expires_at = min(expires_at,
+                             starts.timestamp() - close_min * 60)
+        if expires_at <= now:
+            log("urgent episode skipped: showtime too close ({0})"
+                .format(schdl_no), "DEBUG")
+            return None
+        digest = hashlib.sha1("{0}|{1}|{2:.0f}".format(
+            schdl_no, ",".join(seats), now).encode("utf-8")).hexdigest()[:8]
+        entry = {
+            "id": digest,
+            "schdl_no": schdl_no,
+            "seats": seats,
+            # ASCII label only: this text goes to every urgent channel.
+            "label": "{0} {1} seats {2}".format(
+                "{0}/{1}".format(str((meta or {}).get("playDe") or "")[4:6],
+                                 str((meta or {}).get("playDe") or "")[6:8]),
+                fmt_hhmm((meta or {}).get("playStartTime")),
+                ",".join(seats)),
+            "created_at": now,
+            "expires_at": expires_at,
+            "send_count": 0,
+            "last_sent_at": 0.0,
+            "next_due_at": now,
+            "acked_at": 0.0,
+            "pushover_receipt": "",
+        }
+        self.urgent_alerts.append(entry)
+        self._send_urgent(entry, now)
+        self.save_state()
+        return entry
+
+    def _send_urgent(self, entry, now=None):
+        """Send one urgent round on every configured channel.
+
+        The round counts toward the cap when at least one channel took
+        it. When every channel failed it does not count, and the next
+        try is due in 60 s (in --once mode: the next run), so a telegram
+        outage cannot burn the cap without the user seeing anything.
+        Pushover emergency is sent once per episode (it repeats and is
+        acked on the device); ntfy and telegram repeat every round.
+        """
+        now = time.time() if now is None else now
+        if TELEGRAM_DEFERRED["active"]:
+            entry["next_due_at"] = now    # serviced again after the flush
+            return False
+        sent_any = False
+        if telegram_send_urgent(entry):
+            sent_any = True
+        if ntfy_send_urgent(entry):
+            sent_any = True
+        if CONFIG.get("PUSHOVER_ENABLED") and not entry.get("pushover_receipt"):
+            receipt = pushover_send_urgent(entry)
+            if receipt:
+                entry["pushover_receipt"] = receipt
+                sent_any = True
+        repeat_sec = _urgent_int("URGENT_ACK_REPEAT_MINUTES", 5, 1, 120) * 60
+        if sent_any:
+            entry["send_count"] = int(entry.get("send_count") or 0) + 1
+            entry["last_sent_at"] = now
+            entry["next_due_at"] = now + repeat_sec
+            log("urgent S-class alert sent ({0}/{1}) id={2} seats={3}".format(
+                entry["send_count"],
+                _urgent_int("URGENT_ACK_MAX_SENDS", 6, 1, 20),
+                entry.get("id"), ",".join(entry.get("seats") or [])))
+        else:
+            entry["next_due_at"] = now + 60
+            log("urgent S-class alert failed on every channel id={0}; "
+                "retrying next run".format(entry.get("id")), "WARN")
+        return sent_any
+
+    def service_urgent_alerts(self, now=None):
+        """Repeat due unacked episodes; honour Pushover in-app acks.
+
+        Safe to call at every run boundary: disabled, acked, capped and
+        expired episodes are all no-ops. Returns the rounds sent.
+        """
+        if not urgent_ack_enabled():
+            return 0
+        now = time.time() if now is None else now
+        cap = _urgent_int("URGENT_ACK_MAX_SENDS", 6, 1, 20)
+        sent = 0
+        changed = False
+        for entry in self.prune_urgent_alerts(now):
+            if entry.get("acked_at"):
+                continue
+            if entry.get("pushover_receipt") and pushover_receipt_acked(
+                    entry.get("pushover_receipt")):
+                entry["acked_at"] = now
+                changed = True
+                log("urgent episode acked in pushover app id={0}"
+                    .format(entry.get("id")))
+                continue
+            if int(entry.get("send_count") or 0) >= cap:
+                continue        # cap reached: tombstone until expiry
+            if float(entry.get("next_due_at") or 0) > now:
+                continue
+            if self._send_urgent(entry, now):
+                sent += 1
+            changed = True
+        if changed:
+            self.save_state()
+        return sent
+
+    def ack_urgent_alerts(self, alert_id=None, now=None):
+        """Acknowledge one episode by id, or every active one. Returns count."""
+        now = time.time() if now is None else now
+        self.prune_urgent_alerts(now)
+        acked = 0
+        for entry in self.urgent_alerts:
+            if entry.get("acked_at"):
+                continue
+            if alert_id and str(entry.get("id")) != str(alert_id):
+                continue
+            entry["acked_at"] = now
+            acked += 1
+            log("urgent episode acknowledged id={0}".format(entry.get("id")))
+        if acked:
+            self.save_state()
+        return acked
 
     @staticmethod
     def starts_at(item):
@@ -2244,6 +2651,12 @@ class Watcher(object):
                 self.target_rows, self.target_seat_lo, self.target_seat_hi)
         schdl_no = str(meta.get("playSchdlNo") or "")
         seat_text = ", ".join("{0}{1}".format(r, n) for r, n in targets)
+        # Only S-class seats that newly appeared open an urgent episode;
+        # an S seat that was already open in an earlier alert does not.
+        new_names = set(new_seats or [])
+        urgent_s_seats = [(r, n) for r, n in targets
+                          if self.is_s_class(r, n)
+                          and "{0}{1}".format(r, n) in new_names]
         alerted_at_before = dict(
             ("{0}|{1}{2}".format(schdl_no, r, n),
              self.alerted_at.get("{0}|{1}{2}".format(schdl_no, r, n)))
@@ -2253,6 +2666,9 @@ class Watcher(object):
             self.mark_notice()
             self.mark_alerted_at(schdl_no, targets)
             self.save_state()   # record at once so the same seat is not alerted twice
+            # Urgent episode only after the main alert really landed
+            # (for a queued alert this runs at flush, VPN already down).
+            self.start_urgent_alert(meta, urgent_s_seats)
             log("alert sent: {0} {1} -> {2}".format(
                 fmt_de(meta.get("playDe")), fmt_hhmm(meta.get("playStartTime")), seat_text))
         def _failed():
@@ -2281,6 +2697,9 @@ class Watcher(object):
                     "movieNm", "theabExpoNm", "restSeatCnt", "totSeatCnt")),
                 "seats": [dict((k, x.get(k)) for k in ("rowNm", "seatNo", "seatStatCd"))
                           for x in (seats or [])],
+                # So a successful pending retry can still open the urgent
+                # episode the failed first delivery never started.
+                "urgent_s_seats": [[r, n] for r, n in urgent_s_seats],
             })
             self.save_state()
         result = deliver_alert(text, schdl_no=schdl_no, before=before, photo=photo,
@@ -3515,6 +3934,9 @@ def retry_pending_alerts(watcher):
             if it.get("schdl_no") and seats:
                 watcher.mark_alerted_at(str(it["schdl_no"]), seats)
             log("undelivered alert sent: {0}".format(it.get("label") or ""))
+            urgent_seats = [(r, n) for r, n in (it.get("urgent_s_seats") or [])]
+            if urgent_seats:
+                watcher.start_urgent_alert(it.get("meta") or {}, urgent_seats)
         else:
             failed += 1
             remaining.append(it)
@@ -3614,6 +4036,9 @@ def main():
     # Runs before the VPN goes up (plain route) and does not touch the sweep.
     if telegram_ok:
         answer_telegram_commands(watcher)
+    # Urgent repeats due since the last run (acks above already applied).
+    # No-op while URGENT_ACK_ENABLED is off.
+    watcher.service_urgent_alerts()
     # ---- alerts the last run could not deliver (before the VPN goes up) ----
     if telegram_ok and watcher.pending_alerts:
         retry_pending_alerts(watcher)
@@ -3697,6 +4122,12 @@ def main():
                     log("--once: swept once, exiting")
                     return 0
 
+                # Continuous mode only: while an urgent episode is active,
+                # poll for its ack and service repeats each cycle instead
+                # of only at process start. --once returned above already.
+                if watcher.has_active_urgent():
+                    answer_telegram_commands(watcher)
+                    watcher.service_urgent_alerts()
                 wait = random.uniform(CONFIG["POLL_MIN_SEC"], CONFIG["POLL_MAX_SEC"])
                 if client.fail_count:
                     wait = max(wait, client.cooldown_until - time.time())
@@ -3710,6 +4141,9 @@ def main():
         #   2) only then send queued alerts over the normal route
         bypass.teardown()
         flush_deferred_alerts(watcher)
+        # Episodes opened by the flush already sent their first round in
+        # on_sent; this only sends rounds that fell due during the sweep.
+        watcher.service_urgent_alerts()
         watcher.save_state()
         # 3) the dead man's switch, plain route, never affects the exit code
         if sweep_ok:

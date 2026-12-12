@@ -21,6 +21,17 @@ jobs:
       TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
       TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
       HC_PING_URL: ${{ secrets.HC_PING_URL }}
+      # Urgent ack alert (off unless the vars/secrets below are set)
+      URGENT_ACK_ENABLED: ${{ vars.URGENT_ACK_ENABLED }}
+      URGENT_ACK_REPEAT_MINUTES: ${{ vars.URGENT_ACK_REPEAT_MINUTES }}
+      URGENT_ACK_MAX_SENDS: ${{ vars.URGENT_ACK_MAX_SENDS }}
+      URGENT_ACK_TTL_MINUTES: ${{ vars.URGENT_ACK_TTL_MINUTES }}
+      PUSHOVER_ENABLED: ${{ vars.PUSHOVER_ENABLED }}
+      PUSHOVER_APP_TOKEN: ${{ secrets.PUSHOVER_APP_TOKEN }}
+      PUSHOVER_USER_KEY: ${{ secrets.PUSHOVER_USER_KEY }}
+      NTFY_ENABLED: ${{ vars.NTFY_ENABLED }}
+      NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
+      NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
     steps:
       - name: checkout
         uses: actions/checkout@v4
