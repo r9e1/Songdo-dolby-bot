@@ -580,8 +580,12 @@ class MegaboxClient(object):
             self.retry_after = 0.0
         self.ua_index = 0
         self.slow_calls = 0
-        self.vpn = None
-        self.http_cache = {}      # request key -> {"etag": ..., "last_modified": ...}
+        # Keep self.vpn and the http_cache object identity: main() wires
+        # client.vpn to the bypass and client.http_cache to watcher.http_cache.
+        # Rebinding either here would silently detach slow-node blacklisting
+        # and ETag state persistence. Clear in place instead.
+        if self.http_cache:
+            self.http_cache.clear()
         self.cooldown_until = time.time() + wait
         log("{0} -> retry in {1:.0f}s (consecutive failures {2})".format(why, wait, self.fail_count), "WARN")
 
@@ -627,6 +631,17 @@ class MegaboxClient(object):
     def dolby_schedule(self, play_de, first=False):
         """Schedule of the Dolby auditorium(s) alone: no movie filter needed."""
         return self.schedule(play_de, "", first)
+
+    def verify_access(self):
+        """HTTP-level proof the site answers us (not just TCP 443 open).
+
+        A WAF can accept the TCP connection and still answer 403 / a
+        challenge page, so probe_tcp alone must never count as success.
+        Raises Blocked on a block/challenge, ApiError on other failures.
+        """
+        today = datetime.now().strftime("%Y%m%d")
+        self.schedule(today, "", first=True)
+        return True
 
     # ---- stage 2: seat map ----
     def seats(self, play_schdl_no, rest_hint=0, total_hint=0):
@@ -952,10 +967,14 @@ def telegram_send_photo(caption, photo):
     return telegram_send(caption)
 
 
-def deliver_alert(text, schdl_no="", before=None, photo=None):
+def deliver_alert(text, schdl_no="", before=None, photo=None,
+                  on_sent=None, on_fail=None, alerted_at_before=None):
     """Send now, or hold while the VPN tunnel is up and send after it ends.
 
-    Returns "sent", "queued" or "failed".
+    Returns "sent", "queued" or "failed". Callers must not consume
+    cooldowns / notice timestamps for a "queued" alert: on_sent runs only
+    once the message is really delivered (immediately, or from
+    flush_deferred_alerts), on_fail runs if delivery ultimately fails.
     """
     if TELEGRAM_DEFERRED["active"]:
         TELEGRAM_DEFERRED["queue"].append({
@@ -963,11 +982,19 @@ def deliver_alert(text, schdl_no="", before=None, photo=None):
             "schdl_no": str(schdl_no or ""),
             "before": set(before or ()),
             "photo": photo,
+            "on_sent": on_sent,
+            "on_fail": on_fail,
+            "alerted_at_before": dict(alerted_at_before or {}),
         })
         return "queued"
-    if photo:
-        return "sent" if telegram_send_photo(text, photo) else "failed"
-    return "sent" if telegram_send(text) else "failed"
+    ok = telegram_send_photo(text, photo) if photo else telegram_send(text)
+    if ok:
+        if on_sent:
+            on_sent()
+        return "sent"
+    if on_fail:
+        on_fail()
+    return "failed"
 
 
 # ======================================================================
@@ -992,7 +1019,7 @@ class Watcher(object):
         self.fail_streak = 0              # consecutive failed sweeps
         self.pending_notice = set()       # new dates not announced yet (no showtime seen)
         self.stats = {"dates": 0, "showtimes": 0, "found": 0, "sent": 0, "failed": 0,
-                      "unknown": 0}
+                      "unknown": 0, "seat_needed": 0, "seat_ok": 0}
 
         rows = set(CONFIG["TARGET_ROWS"].upper())
         self.target_rows = rows
@@ -1009,6 +1036,10 @@ class Watcher(object):
         self.vpn_preferred_ip = ""    # vpn server that worked last time
         self.http_cache = {}          # "seat:<no>" -> {"etag", "last_modified"}
         self.started_at = time.time()
+        # Heartbeat baseline when nothing was ever sent. Persisted in
+        # state.json; without it every --once run would reset the clock
+        # to its own start and the 12h heartbeat could never fire.
+        self.first_seen_at = self.started_at
         self.sweep_summary = []       # [(playDe, start, rest, total)] of the last sweep
 
     # ---------- state file (carried between runs) ----------
@@ -1047,6 +1078,9 @@ class Watcher(object):
             self.vpn_fail_notified_at = float(st.get("vpn_fail_notified_at") or 0)
             self.fail_streak = int(st.get("fail_streak") or 0)
             self.last_notice_at = float(st.get("last_notice_at") or 0)
+            # Old state files have no first_seen_at: start the heartbeat
+            # clock at migration time rather than never.
+            self.first_seen_at = float(st.get("first_seen_at") or 0) or time.time()
             self.vpn_blacklist = dict((str(k), float(v or 0))
                                       for k, v in (st.get("vpn_blacklist") or {}).items())
             self.vpn_preferred_ip = str(st.get("vpn_preferred_ip") or "")
@@ -1099,30 +1133,45 @@ class Watcher(object):
                 "사유: {1}\n\n"
                 "10분마다 다시 시도하고, 자리가 나면 바로 알려드릴게요.").format(
             self.fail_streak, reason)
-        if deliver_alert(text) == "failed":
+        def _sent():
+            self.mark_notice()
+            self.vpn_fail_notified_at = now
+            self.save_state()
+        # Queued (VPN window): cooldown is consumed only in _sent, after
+        # flush_deferred_alerts really delivers. A failed flush leaves
+        # vpn_fail_notified_at untouched so the next run can retry.
+        result = deliver_alert(text, on_sent=_sent)
+        if result == "failed":
             return False
-        self.mark_notice()
-        self.vpn_fail_notified_at = now
-        self.save_state()
         return True
 
     def note_scan_success(self):
         """Say once that the sweeps are working again, after an alerted failure."""
         had = int(self.fail_streak or 0)
-        alerted = bool(self.vpn_fail_notified_at)
+        notified_at = float(self.vpn_fail_notified_at or 0)
         self.fail_streak = 0
-        if not (had and alerted):
+        if not (had and notified_at):
             return False
-        self.vpn_fail_notified_at = 0.0
         text = ("✅ 송도 돌비 알리미 정상 복구\n\n"
                 "연속 {0}회 실패 뒤에 다시 점검에 성공했습니다.\n"
                 "계속 감시합니다.").format(had)
-        ok = deliver_alert(text) != "failed"
-        if ok:
+        def _sent():
+            self.vpn_fail_notified_at = 0.0
             self.mark_notice()
+            self.save_state()
+        def _failed():
+            # Roll back so the next successful sweep retries the notice.
+            self.fail_streak = had
+            self.vpn_fail_notified_at = notified_at
+        result = deliver_alert(text, on_sent=_sent, on_fail=_failed)
         log("scan recovered after {0} failure(s)".format(had))
-        self.save_state()
-        return ok
+        if result == "sent":
+            pass  # _sent already saved state
+        elif result == "queued":
+            pass  # _sent/_failed run at flush; final save_state persists it
+        else:
+            self.save_state()
+        return result != "failed"
 
     def maybe_heartbeat(self):
         """One quiet message when 12 hours passed without any alert at all.
@@ -1136,7 +1185,10 @@ class Watcher(object):
             hours = 0
         if hours <= 0:
             return False
-        last = float(self.last_notice_at or 0) or float(self.started_at or 0)
+        if not float(self.first_seen_at or 0):
+            self.first_seen_at = time.time()
+            self.save_state()
+        last = float(self.last_notice_at or 0) or float(self.first_seen_at or 0)
         if not last or (time.time() - last) < hours * 3600:
             return False
 
@@ -1155,13 +1207,14 @@ class Watcher(object):
             if len(rows) > 8:
                 lines.append("… 외 {0}회차".format(len(rows) - 8))
         text = "\n".join(lines)
-        result = deliver_alert(text)
-        if result == "failed":
-            return False
-        self.mark_notice()
-        log("heartbeat sent (no alert for {0}h)".format(hours))
-        self.save_state()
-        return True
+        def _sent():
+            self.mark_notice()
+            log("heartbeat sent (no alert for {0}h)".format(hours))
+            self.save_state()
+        # Queued/failed: last_notice_at stays put, so it retries next run
+        # instead of being suppressed for another heartbeat window.
+        result = deliver_alert(text, on_sent=_sent)
+        return result != "failed"
 
     def prune_state(self):
         """Forget showtimes whose date is over so state.json stays small."""
@@ -1198,6 +1251,7 @@ class Watcher(object):
             "vpn_fail_notified_at": self.vpn_fail_notified_at,
             "fail_streak": self.fail_streak,
             "last_notice_at": self.last_notice_at,
+            "first_seen_at": self.first_seen_at,
             "vpn_blacklist": self.vpn_blacklist,
             "vpn_preferred_ip": self.vpn_preferred_ip,
             "http_cache": self.http_cache,
@@ -1341,13 +1395,22 @@ class Watcher(object):
 
     # ---------- dates ----------
     def refresh_dates(self, force=False):
+        """True when the date list is fresh (just read, or still in window).
+
+        False when the read failed: callers must not report a sweep on
+        stale dates as a success.
+        """
         if not force and (time.time() - self.dates_refreshed_at) < CONFIG["DATES_REFRESH_MINUTES"] * 60:
-            return
+            return True
         today = datetime.now().strftime("%Y%m%d")
         open_dates = []
+        read_ok = False
+        read_failed = False
         try:
             _, open_dates, _ = self.c.schedule(today, self.movie_no, first=True)
+            read_ok = True
         except ApiError as e:
+            read_failed = True
             log("date list read failed: {0}".format(e), "WARN")
         if not open_dates:
             # The movie has no showtime on today's sheet (end of its run, or a new
@@ -1355,10 +1418,12 @@ class Watcher(object):
             # branch still says which dates are on sale.
             try:
                 _, open_dates, _ = self.c.dolby_schedule(today, first=True)
+                read_ok = True
                 if open_dates:
                     log("no date for '{0}' on today's sheet -> using the Dolby calendar".format(
                         CONFIG["MOVIE_KEYWORD"]))
             except ApiError as e:
+                read_failed = True
                 log("Dolby calendar read failed: {0}".format(e), "WARN")
         if open_dates:
             new = [d for d in open_dates if d not in self.open_dates]
@@ -1374,6 +1439,11 @@ class Watcher(object):
             self.pending_notice &= set(self.open_dates)
             log("watching {0} date(s): {1}".format(
                 len(self.open_dates), ", ".join(fmt_de(d) for d in self.open_dates)))
+            return True
+        # No dates came back. That is only a trustworthy answer when a
+        # read actually succeeded and none failed; otherwise the caller
+        # is looking at stale state (or nothing) and must not succeed.
+        return read_ok and not read_failed
 
     def notify_new_dates(self, dates):
         """One short notice when a date starts selling - before any seat check."""
@@ -1383,10 +1453,15 @@ class Watcher(object):
                 "🎬 {1}\n\n"
                 "좌석이 열리는 대로 목표 자리가 나오면 바로 알려드릴게요.").format(
             days, CONFIG["MOVIE_KEYWORD"])
-        result = deliver_alert(text)
-        if result != "failed":
+        wanted = set(dates)
+        def _sent():
+            self.pending_notice -= wanted
             self.mark_notice()
+        # pending_notice is consumed only on real delivery; a queued
+        # notice that fails at flush stays pending for the next sweep.
+        result = deliver_alert(text, on_sent=_sent)
         log("new-date notice: {0} ({1})".format(days, result))
+        return result
 
     def pick_dates(self):
         n = int(CONFIG["DATES_PER_CYCLE"])
@@ -1516,7 +1591,8 @@ class Watcher(object):
             lines.append("✅ H~J열 11~14번(정중앙)이 포함돼 있어요. 지금 바로 잡으세요!")
         return "\n".join(lines)
 
-    def alert(self, meta, targets, new_seats, before=None, seats=None):
+    def alert(self, meta, targets, new_seats, before=None, seats=None,
+              prev_rest_before=None):
         seat_index = {}
         for x in seats or []:
             try:
@@ -1529,26 +1605,38 @@ class Watcher(object):
             photo = render_seat_map(
                 seats, meta, self.s_rows, self.s_seat_lo, self.s_seat_hi,
                 self.target_rows, self.target_seat_lo, self.target_seat_hi)
-        result = deliver_alert(text, schdl_no=str(meta.get("playSchdlNo") or ""),
-                               before=before, photo=photo)
+        schdl_no = str(meta.get("playSchdlNo") or "")
         seat_text = ", ".join("{0}{1}".format(r, n) for r, n in targets)
-        if result != "failed":
+        alerted_at_before = dict(
+            ("{0}|{1}{2}".format(schdl_no, r, n),
+             self.alerted_at.get("{0}|{1}{2}".format(schdl_no, r, n)))
+            for r, n in targets)
+        def _sent():
             self.stats["sent"] += 1
             self.mark_notice()
-            self.mark_alerted_at(str(meta.get("playSchdlNo") or ""), targets)
+            self.mark_alerted_at(schdl_no, targets)
             self.save_state()   # record at once so the same seat is not alerted twice
-            if result == "queued":
-                log("alert queued (sent over the normal route after the VPN ends): "
-                    "{0} {1} -> {2}".format(fmt_de(meta.get("playDe")),
-                                            fmt_hhmm(meta.get("playStartTime")), seat_text))
+            log("alert sent: {0} {1} -> {2}".format(
+                fmt_de(meta.get("playDe")), fmt_hhmm(meta.get("playStartTime")), seat_text))
+        def _failed():
+            self.stats["failed"] += 1
+            # Roll back the tentative confirmation in handle_showtime so
+            # the next sweep sees the seat-count rise again and retries.
+            # alerted/alerted_at are also restored by flush_deferred_alerts.
+            if prev_rest_before is None:
+                self.prev_rest.pop(schdl_no, None)
             else:
-                log("alert sent: {0} {1} -> {2}".format(
-                    fmt_de(meta.get("playDe")), fmt_hhmm(meta.get("playStartTime")), seat_text))
-            return True
-        self.stats["failed"] += 1
-        log("alert failed (retrying on the next sweep): {0} {1} -> {2}".format(
-            fmt_de(meta.get("playDe")), fmt_hhmm(meta.get("playStartTime")), seat_text))
-        return False
+                self.prev_rest[schdl_no] = prev_rest_before
+            log("alert failed (retrying on the next sweep): {0} {1} -> {2}".format(
+                fmt_de(meta.get("playDe")), fmt_hhmm(meta.get("playStartTime")), seat_text))
+        result = deliver_alert(text, schdl_no=schdl_no, before=before, photo=photo,
+                               on_sent=_sent, on_fail=_failed,
+                               alerted_at_before=alerted_at_before)
+        if result == "queued":
+            log("alert queued (sent over the normal route after the VPN ends): "
+                "{0} {1} -> {2}".format(fmt_de(meta.get("playDe")),
+                                        fmt_hhmm(meta.get("playStartTime")), seat_text))
+        return result != "failed"
 
     # ---------- handle one showtime ----------
     def showtime_meta(self, item):
@@ -1575,17 +1663,21 @@ class Watcher(object):
         }
 
     def handle_showtime(self, item, is_first_sweep):
+        """Handle one showtime.
+
+        Returns None when no seat-map check was needed, True when a
+        needed check succeeded, False when it failed. prev_rest/alerted
+        are confirmed only after the seat map (and any alert) succeeds,
+        so a failure leaves the seat-count rise visible to the next
+        sweep instead of being swallowed.
+        """
         schdl_no = str(item.get("playSchdlNo"))
         meta = self.showtime_meta(item)
         rest = meta["restSeatCnt"]
         self.meta[schdl_no] = meta
-
         prev = self.prev_rest.get(schdl_no)
-        self.prev_rest[schdl_no] = rest
 
         if rest <= 0:
-            # "0 seats" is only sold out when the answer is consistent. A missing or
-            # non numeric counter, or no seat total, is UNKNOWN: keep what we know.
             raw_rest = item.get("restSeatCnt")
             consistent = (str(raw_rest).strip().isdigit() and int(meta["totSeatCnt"]) > 0)
             if not consistent:
@@ -1593,11 +1685,11 @@ class Watcher(object):
                 log("{0} {1}: UNKNOWN (rest={2}, total={3}) - state kept".format(
                     fmt_de(meta["playDe"]), fmt_hhmm(meta["playStartTime"]),
                     raw_rest, meta["totSeatCnt"]), "WARN")
-                return
-            # No seats left: no need to read the seat map
+                return False
+            self.prev_rest[schdl_no] = rest
             if self.alerted.get(schdl_no):
                 self.alerted[schdl_no] = set()
-            return
+            return None
 
         need_seat = False
         reason = ""
@@ -1611,34 +1703,38 @@ class Watcher(object):
                 need_seat, reason = True, "periodic seat-map check"
 
         if not need_seat:
-            return
+            self.prev_rest[schdl_no] = rest
+            return None
 
+        self.stats["seat_needed"] = self.stats.get("seat_needed", 0) + 1
         try:
             seats = self.check_seats(schdl_no, rest=rest, total=meta["totSeatCnt"])
         except SeatMapUnavailable as e:
-            # A broken/partial map must never wipe what we already know.
             self.seat_fail[schdl_no] = self.seat_fail.get(schdl_no, 0) + 1
             log("seat map unusable ({0} {1}): {2} (consecutive {3})".format(
                 fmt_de(meta["playDe"]), fmt_hhmm(meta["playStartTime"]), e,
                 self.seat_fail[schdl_no]), "WARN")
-            return
+            return False
         except ApiError as e:
             self.seat_fail[schdl_no] = self.seat_fail.get(schdl_no, 0) + 1
             log("seat map read failed ({0} {1}): {2}".format(
                 fmt_de(meta["playDe"]), fmt_hhmm(meta["playStartTime"]), e), "WARN")
             if self.seat_fail[schdl_no] >= 3:
                 raise
-            return
+            return False
         self.seat_fail[schdl_no] = 0
+        self.stats["seat_ok"] = self.stats.get("seat_ok", 0) + 1
         if seats is None:
-            return
+            # 304 / checked seconds ago: map unchanged, observation holds.
+            self.prev_rest[schdl_no] = rest
+            return True
 
         targets = self.target_seats(seats)
         names = ["{0}{1}".format(r, n) for r, n in targets]
         before = self.alerted.get(schdl_no, set())
-        new_seats = [s for s in names
-                     if s not in before and not self.recently_alerted(schdl_no, s)]
-        held = [s for s in names if s not in before and s not in new_seats]
+        new_seats = [x for x in names
+                     if x not in before and not self.recently_alerted(schdl_no, x)]
+        held = [x for x in names if x not in before and x not in new_seats]
 
         if targets:
             self.stats["found"] += 1
@@ -1650,8 +1746,6 @@ class Watcher(object):
             log("{0} {1} -> no target seat (reason: {2}, remaining {3})".format(
                 fmt_de(meta["playDe"]), fmt_hhmm(meta["playStartTime"]), reason, rest))
 
-        self.alerted[schdl_no] = set(names)
-
         if new_seats:
             first_look = (prev is None)
             mode = str(CONFIG.get("ALERT_ON_FIRST_SCAN", "priority")).lower()
@@ -1661,9 +1755,24 @@ class Watcher(object):
             elif first_look and mode == "priority" and not has_prio:
                 log("  (first sweep - no centre seat, alert skipped)", "DEBUG")
             else:
-                if not self.alert(meta, targets, new_seats, before, seats=seats):
-                    # A failed send must not stay marked as alerted -> retry next run
+                # Tentative confirmation: alert() rolls prev_rest back on
+                # delivery failure (including a queued alert failing at
+                # flush), and flush restores alerted/alerted_at.
+                self.alerted[schdl_no] = set(names)
+                self.prev_rest[schdl_no] = rest
+                if not self.alert(meta, targets, new_seats, before, seats=seats,
+                                  prev_rest_before=prev):
                     self.alerted[schdl_no] = before
+                    if prev is None:
+                        self.prev_rest.pop(schdl_no, None)
+                    else:
+                        self.prev_rest[schdl_no] = prev
+                    return True   # seat check worked; alert retries next sweep
+                return True
+
+        self.alerted[schdl_no] = set(names)
+        self.prev_rest[schdl_no] = rest
+        return True
 
     # ---------- one sweep ----------
     def cycle(self, is_first_sweep=False):
@@ -1679,11 +1788,11 @@ class Watcher(object):
         if not self.c.ok():
             return False
         self.stats = {"dates": 0, "showtimes": 0, "found": 0, "sent": 0, "failed": 0,
-                      "unknown": 0}
-        self.refresh_dates()
+                      "unknown": 0, "seat_needed": 0, "seat_ok": 0}
+        dates_fresh = self.refresh_dates()
         if not self.open_dates:
-            log("no open dates. Will check again shortly.", "WARN")
-            return True
+            log("no open dates - sweep failed, will check again shortly.", "WARN")
+            return False
 
         self.sweep_summary = []
         dates = self.pick_dates()
@@ -1720,7 +1829,7 @@ class Watcher(object):
                 did_work = True
                 continue
             if play_de in self.pending_notice:
-                self.pending_notice.discard(play_de)
+                # notify_new_dates consumes pending_notice only on delivery.
                 self.notify_new_dates([play_de])
             # New showtimes and the next one to start first: the same reason.
             eligible.sort(key=lambda x: (
@@ -1737,12 +1846,20 @@ class Watcher(object):
                 self.handle_showtime(item, is_first_sweep)
             self.c.success()
             did_work = True
-        if did_work:
-            self.maybe_heartbeat()
         if self.stats["showtimes"] and self.stats["unknown"] >= self.stats["showtimes"]:
             raise ApiError("UNKNOWN: every showtime returned an inconsistent answer")
         if not ok_dates and last_error is not None:
             raise last_error      # nothing was read at all -> backoff / failure alert
+        if not dates_fresh:
+            # Swept stale dates: seats may still have been alerted, but
+            # this must not count as a successful sweep / reset failures.
+            log("date list refresh failed - sweep not counted as success", "WARN")
+            return False
+        if self.stats.get("seat_needed") and not self.stats.get("seat_ok"):
+            log("every needed seat-map check failed - sweep not a success", "WARN")
+            return False
+        if did_work:
+            self.maybe_heartbeat()
         return did_work
 
 
@@ -2033,8 +2150,14 @@ def parse_vpngate_json(text):
 class VpnBypass(object):
     """Fall back to a free VPN for the site host only, when direct access is blocked."""
 
-    def __init__(self, watcher=None):
+    def __init__(self, watcher=None, verify=None):
         self.watcher = watcher
+        # verify: callable proving HTTP-level access (e.g.
+        # MegaboxClient.verify_access). Raises Blocked on a block /
+        # challenge, ApiError on other failures. Injected by main() so
+        # this class stays decoupled from the client. When None, only
+        # the old TCP probe is available (not used by main()).
+        self.verify = verify
         self.mode = "none"      # none / direct / vpn / failed
         self.ok = False
         self.detail = ""
@@ -2064,6 +2187,20 @@ class VpnBypass(object):
                 self.server.get("port"), self.server.get("proto"))
         return "failed: {0}".format(self.detail or "unknown")
 
+    def _verify_http(self):
+        """(ok, blocked, reason): HTTP-level check via the injected callable."""
+        if self.verify is None:
+            return (True, False, "no verify callable; TCP probe only")
+        try:
+            self.verify()
+            return (True, False, "")
+        except Blocked as e:
+            return (False, True, str(e))
+        except ApiError as e:
+            return (False, False, str(e))
+        except Exception as e:
+            return (False, False, "verify error: {0}".format(e))
+
     def prepare(self):
         """Try a direct connection first; bring up a VPN only when it is blocked."""
         hosts = vpn_hosts()
@@ -2072,11 +2209,22 @@ class VpnBypass(object):
 
         ip = probe_tcp(self.host, t)
         if ip and not CONFIG["VPN_FORCE"]:
-            log("direct access OK ({0} -> {1}) - continuing without a VPN".format(self.host, ip))
-            self.mode, self.ok, self.detail = "direct", True, "direct access works"
-            return True
-        if ip:
-            log("VPN_FORCE=1 - direct access works but checking through the VPN", "WARN")
+            # TCP open is not enough: a WAF answers 403/challenge on an
+            # open connection. Only a real API answer counts as direct.
+            ok, blocked, why = self._verify_http()
+            if ok:
+                log("direct access OK ({0} -> {1}, API verified) - no VPN".format(
+                    self.host, ip))
+                self.mode, self.ok, self.detail = "direct", True, "direct access works"
+                return True
+            if not blocked:
+                self.mode, self.detail = "failed", "direct API check failed: {0}".format(why)
+                log(self.detail, "ERROR")
+                return False
+            log("direct access blocked at HTTP level ({0}) -> trying a free VPN".format(why),
+                "WARN")
+        elif ip:
+            log("VPN_FORCE=1 - direct TCP works but checking through the VPN", "WARN")
         else:
             log("direct access failed ({0}:443, {1:.0f}s timeout) -> trying a free VPN".format(
                 self.host, t), "WARN")
@@ -2158,17 +2306,32 @@ class VpnBypass(object):
 
             self._log_isolation()
             if probe_tcp(self.host, 6):
-                self._remember(s, True)
+                # Pin first so the verify request itself uses the tunnel IP,
+                # and reset the session for the new exit IP before verifying.
+                if self.target_ips:
+                    for h in hosts:
+                        VPN_ROUTE_PIN[h] = self.target_ips[0]
+                    socket.getaddrinfo = _pinned_getaddrinfo
                 self._new_ip()
-                self.mode, self.ok = "vpn", True
-                self.detail = "via {0} ({1})".format(s["name"], ip)
-                log("site reachable - VPN route confirmed ({0})".format(self.detail))
-                TELEGRAM_DEFERRED["active"] = True
-                # Pin the tunnelled IP so later requests cannot leak to another one
-                for h in hosts:
-                    VPN_ROUTE_PIN[h] = self.target_ips[0]
-                socket.getaddrinfo = _pinned_getaddrinfo
-                return True
+                ok, blocked, why = self._verify_http()
+                if ok:
+                    # Preferred only after HTTP proof, never on TCP alone.
+                    self._remember(s, True)
+                    self.mode, self.ok = "vpn", True
+                    self.detail = "via {0} ({1})".format(s["name"], ip)
+                    log("site reachable - VPN route API-verified ({0})".format(self.detail))
+                    TELEGRAM_DEFERRED["active"] = True
+                    return True
+                if blocked:
+                    # This exit IP is burned at the WAF: blacklist it and
+                    # try the next server in the same run.
+                    log("  VPN exit blocked at HTTP level ({0}) -> blacklist, next server".format(why),
+                        "WARN")
+                    self._remember(s, False)
+                else:
+                    log("  VPN API check failed ({0}) -> next server".format(why), "WARN")
+                self.teardown()
+                continue
 
             # The tunnel itself works but the site does not answer through it:
             # that is a site/side state, not a dead relay, so it is not
@@ -2357,6 +2520,8 @@ class VpnBypass(object):
             return False
         ttl = float(CONFIG.get("VPN_BLACKLIST_HOURS") or 3) * 3600
         self.watcher.vpn_blacklist[ip] = time.time() + ttl
+        if self.watcher.vpn_preferred_ip == ip:
+            self.watcher.vpn_preferred_ip = ""
         if self.watcher.vpn_preferred_ip == ip:
             self.watcher.vpn_preferred_ip = ""
         self.watcher.save_state()
@@ -2575,11 +2740,21 @@ def flush_deferred_alerts(watcher=None):
               if it.get("photo") else telegram_send(it["text"]))
         if ok:
             sent += 1
+            if it.get("on_sent"):
+                it["on_sent"]()
         else:
             failed += 1
             if watcher is not None and it.get("schdl_no"):
-                # A failed send rolls the alerted record back so the next run retries
+                # Roll back alerted AND alerted_at so the next run retries
+                # instead of being suppressed by the re-alert cooldown.
                 watcher.alerted[it["schdl_no"]] = set(it.get("before") or ())
+                for key, old_ts in (it.get("alerted_at_before") or {}).items():
+                    if old_ts:
+                        watcher.alerted_at[key] = old_ts
+                    else:
+                        watcher.alerted_at.pop(key, None)
+            if it.get("on_fail"):
+                it["on_fail"]()
         time.sleep(0.5)
     queue[:] = []
     log("queued alerts: {0} sent / {1} failed".format(sent, failed))
@@ -2652,7 +2827,7 @@ def main():
     watcher.load_state()
 
     # ---- site access (free VPN fallback only when blocked) ----
-    bypass = VpnBypass(watcher)
+    bypass = VpnBypass(watcher, verify=client.verify_access)
     client.vpn = bypass
     client.http_cache = watcher.http_cache
     bypass.on_ip_change = client.reset_session
