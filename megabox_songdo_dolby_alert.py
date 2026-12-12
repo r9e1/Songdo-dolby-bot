@@ -119,6 +119,8 @@ CONFIG = {
     "SEAT_MAP_IMAGE": True,       # draw the seat map and send it with the alert (sendPhoto)
     "FAIL_ALERT_AFTER": 3,        # consecutive blocked/unknown sweeps before the self-alert
     "FAIL_ALERT_COOLDOWN_HOURS": 6,   # do not repeat that self-alert inside this window
+    "SCHEMA_CANARY_ENABLED": True,    # warn when the api answer shape drifts
+    "SCHEMA_ALERT_COOLDOWN_HOURS": 6, # one drift alert per signature in this window
 
     # ---------- misc ----------
     "LOG_FILE": "",                    # "" = no file logging
@@ -395,6 +397,118 @@ def show_date_of(schdl_no):
     return digits[:6] if len(digits) >= 6 else ""
 
 
+# ----------------------------------------------------------------------
+# schema drift canary: required fields/types of the public json answers
+# (selectMovieList.do -> schedulePage.do -> selectSeatList.do). Core watch
+# fields: restSeatCnt and playSchdlNo (schedule), seatStatCd (seat map).
+# Pure checks only - they never raise and never block the sweep; a drift
+# is reported through MegaboxClient._canary / Watcher.note_schema_drift
+# with a [SCHEMA CANARY] prefix, apart from cancellation alerts.
+# ----------------------------------------------------------------------
+
+def _schema_type(value):
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, (int, float)):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        return "list"
+    if isinstance(value, dict):
+        return "object"
+    return "null" if value is None else type(value).__name__
+
+
+def _schema_is_number(value):
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return True
+    return isinstance(value, str) and value.strip().lstrip("-").isdigit()
+
+
+def _schema_check_items(issues, label, items, fields):
+    """fields: {name: kind} with kind in number/string/present."""
+    seen_bad = set()
+    for item in items:
+        if not isinstance(item, dict):
+            key = label + "[]"
+            if key not in seen_bad:
+                issues.append("{0} item is {1}, expected object".format(
+                    label, _schema_type(item)))
+                seen_bad.add(key)
+            continue
+        for name, kind in fields.items():
+            if name in seen_bad:
+                continue
+            if name not in item or item.get(name) in (None, ""):
+                issues.append("{0}[].{1} missing".format(label, name))
+                seen_bad.add(name)
+            elif kind == "number" and not _schema_is_number(item.get(name)):
+                issues.append("{0}[].{1} is {2}, expected number".format(
+                    label, name, _schema_type(item.get(name))))
+                seen_bad.add(name)
+            elif kind == "string" and not isinstance(item.get(name), str):
+                issues.append("{0}[].{1} is {2}, expected string".format(
+                    label, name, _schema_type(item.get(name))))
+                seen_bad.add(name)
+
+
+def schema_issues_schedule(data, first=False):
+    """Drift in a schedule answer ([] = shape matches the golden fixture)."""
+    if not isinstance(data, dict):
+        return ["schedule answer is {0}, expected object".format(_schema_type(data))]
+    issues = []
+    forms = data.get("movieFormList")
+    if first:
+        movies = data.get("movieList")
+        if movies is None and forms is None:
+            issues.append("movieList and movieFormList both missing")
+        elif movies is not None and not isinstance(movies, list):
+            issues.append("movieList is {0}, expected list".format(_schema_type(movies)))
+        elif isinstance(movies, list):
+            _schema_check_items(issues, "movieList", movies,
+                                {"movieNm": "present"})
+    if forms is not None and not isinstance(forms, list):
+        issues.append("movieFormList is {0}, expected list".format(_schema_type(forms)))
+    elif isinstance(forms, list):
+        _schema_check_items(issues, "movieFormList", forms, {
+            "playSchdlNo": "present", "playDe": "present",
+            "playStartTime": "present", "restSeatCnt": "number",
+            "totSeatCnt": "number"})
+    elif not first:
+        issues.append("movieFormList missing")
+    dates = data.get("movieFormDeList")
+    if dates is not None:
+        if not isinstance(dates, list):
+            issues.append("movieFormDeList is {0}, expected list".format(
+                _schema_type(dates)))
+        else:
+            _schema_check_items(issues, "movieFormDeList", dates,
+                                {"playDe": "present", "formAt": "present"})
+    clock = data.get("crtPlayTimeMap")
+    if clock is not None and not isinstance(clock, dict):
+        issues.append("crtPlayTimeMap is {0}, expected object".format(
+            _schema_type(clock)))
+    return issues
+
+
+def schema_issues_seatmap(data):
+    """Drift in a seat-map answer ([] = shape matches the golden fixture)."""
+    if not isinstance(data, dict):
+        return ["seatmap answer is {0}, expected object".format(_schema_type(data))]
+    seats = data.get("seatListSD01")
+    if seats is None:
+        return ["seatListSD01 missing"]
+    if not isinstance(seats, list):
+        return ["seatListSD01 is {0}, expected list".format(_schema_type(seats))]
+    issues = []
+    _schema_check_items(issues, "seatListSD01", seats, {
+        "rowNm": "present", "seatNo": "number", "seatStatCd": "present"})
+    return issues
+
+
 # ======================================================================
 # 3) cinema client
 # ======================================================================
@@ -454,6 +568,26 @@ class MegaboxClient(object):
         self.vpn = None
         self.http_cache = {}      # request key -> {"etag": ..., "last_modified": ...}
         self._schedule_cache = {}  # (play_de, movie_no, first) -> (epoch, raw answer)
+        self._schema_seen = set()  # drift signatures already reported this run
+        self.on_schema_drift = None  # Watcher.note_schema_drift, when wired
+
+    def _canary(self, kind, issues):
+        """Report schema drift once per signature; never breaks the sweep."""
+        try:
+            if not issues or not CONFIG.get("SCHEMA_CANARY_ENABLED", True):
+                return False
+            signature = kind + ":" + "|".join(sorted(issues))
+            if signature in self._schema_seen:
+                return False
+            self._schema_seen.add(signature)
+            log("[SCHEMA CANARY] {0} answer shape drift: {1}".format(
+                kind, "; ".join(issues)), "WARN")
+            if self.on_schema_drift:
+                self.on_schema_drift(kind, list(issues), signature)
+            return True
+        except Exception as e:
+            log("schema canary failed (ignored): {0}".format(e), "WARN")
+            return False
 
     def _default_headers(self):
         """Headers matching the transport actually in use.
@@ -784,7 +918,9 @@ class MegaboxClient(object):
         if not isinstance(data, dict):
             # Not the object this api returns: an api/parser change, not an
             # empty schedule. Never cache or parse it as "no showtimes".
+            self._canary("schedule", schema_issues_schedule(data, first))
             raise ApiError("schedule payload changed (not a json object)")
+        self._canary("schedule", schema_issues_schedule(data, first))
         if ttl > 0:
             self._schedule_cache[key] = (time.time(), data)
         return data
@@ -832,6 +968,7 @@ class MegaboxClient(object):
             # Same seat map as last time: nothing to parse, nothing to alert.
             log("seat map not modified (304) for {0}".format(play_schdl_no), "DEBUG")
             return None
+        self._canary("seatmap", schema_issues_seatmap(data))
         seats = data.get("seatListSD01") or []
         try:
             rest = int(rest_hint or 0)
@@ -1380,6 +1517,9 @@ class Watcher(object):
         self.tg_cmd_offset = 0
         self.movie_no_saved_at = 0.0
         self._today_items = None    # (epoch, play_de, items) from refresh_dates
+        self.schema_alerted_at = {}  # drift signature -> epoch of last alert
+        if client is not None:
+            client.on_schema_drift = self.note_schema_drift
         self.sweep_summary = []       # [(playDe, start, rest, total)] of the last sweep
 
     # ---------- state file (carried between runs) ----------
@@ -1436,6 +1576,9 @@ class Watcher(object):
             self.telegram_checked_at = float(st.get("telegram_checked_at") or 0)
             self.telegram_ok = bool(st.get("telegram_ok"))
             self.tg_cmd_offset = int(st.get("tg_cmd_offset") or 0)
+            self.schema_alerted_at = dict(
+                (str(k), float(v or 0))
+                for k, v in (st.get("schema_alerted_at") or {}).items())
             # Backoff survives --once runs: a Retry-After / block cooldown
             # must still be honoured by the next scheduled run instead of
             # hammering the site again five minutes later. Only a cooldown a
@@ -1519,6 +1662,33 @@ class Watcher(object):
         if result == "failed":
             return False
         return True
+
+    def note_schema_drift(self, kind, issues, signature):
+        """One distinct alert per drift signature per cooldown window.
+
+        Prefixed [SCHEMA CANARY] so it can never be mistaken for a
+        cancellation alert. Cooldown is consumed only after delivery.
+        """
+        try:
+            cooldown = max(1.0, float(
+                CONFIG.get("SCHEMA_ALERT_COOLDOWN_HOURS") or 6)) * 3600
+        except (TypeError, ValueError):
+            cooldown = 6 * 3600
+        now = time.time()
+        last = float(self.schema_alerted_at.get(signature) or 0)
+        if last and (now - last) < cooldown:
+            return False
+        text = ("[SCHEMA CANARY] api answer shape drift ({0})\n\n"
+                "{1}\n\n"
+                "This is not a cancellation alert. The sweep keeps running; "
+                "the parser may need an update.").format(
+            kind, "\n".join("- " + str(x) for x in issues[:10]))
+        def _sent():
+            self.schema_alerted_at[signature] = now
+            self.mark_notice()
+            self.save_state()
+        result = deliver_alert(text, on_sent=_sent)
+        return result != "failed"
 
     def note_scan_success(self):
         """Say once that the sweeps are working again, after an alerted failure."""
@@ -1636,6 +1806,7 @@ class Watcher(object):
             "telegram_checked_at": self.telegram_checked_at,
             "telegram_ok": self.telegram_ok,
             "tg_cmd_offset": int(self.tg_cmd_offset or 0),
+            "schema_alerted_at": self.schema_alerted_at,
             "cooldown_until": float(getattr(self.c, "cooldown_until", 0) or 0),
             "cooldown_is_block": bool(getattr(self.c, "cooldown_is_block", False)),
             "client_fail_count": int(getattr(self.c, "fail_count", 0) or 0),
