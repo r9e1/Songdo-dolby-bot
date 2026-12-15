@@ -1,0 +1,6 @@
+# Floors carry the security fixes, not a pin: pip still installs the newest
+# release that satisfies them (requests>=2.32.4 fixes the netrc credential
+# leak CVE-2024-47081; older Pillow lines carry the 2024 CMS CVEs).
+requests>=2.32.4
+Pillow>=11.3.0
+curl_cffi>=0.13.0
